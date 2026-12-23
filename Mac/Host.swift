@@ -658,7 +658,7 @@ final class Host: ObservableObject {
     private let displayWake = DisplayWakeOnView()
     private let attachments = AttachmentInbox()
     private func state(_ frame: DesktopFrame? = nil) -> Reply {
-        .state(Snapshot(instance: generation, computer: ProcessInfo.processInfo.hostName, inputEnabled: desktop.inputEnabled, frame: frame, supportsLivePreview: true, displayVideo:true, mediaPush:true, switchesVideoWindow:true, supportsAttachments:true, hostPlatform:"macos", supportsPeer: true, trickleV1:true, desktopBuild:Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""), supportsVideo: true, supportsMotionFrames: true, supportsMacGestures:true, supportsPointerPad: true, supportsManualInput: true, supportsCommandHold:desktop is MacDesktop, supportsLiveDrag:true, supportsRelativePad:true, supportsFluidScroll: true))
+        .state(Snapshot(instance: generation, computer: ProcessInfo.processInfo.hostName, inputEnabled: desktop.inputEnabled, frame: frame, supportsLivePreview: true, displayVideo:true, mediaPush:true, switchesVideoWindow:true, supportsAttachments:true, hostPlatform:"macos", supportsPeer: true, trickleV1:true, desktopBuild:Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""), supportsVideo: true, supportsMotionFrames: true, supportsMacGestures:true, supportsPointerPad: true, supportsManualInput: true, supportsCommandHold:desktop is MacDesktop, supportsRightDrag:true, supportsLiveDrag:true, supportsRelativePad:true, supportsFluidScroll: true))
     }
     func handle(_ request: Request) async -> Reply {
         guard authorized() else { if online { stop() }; return .rejected(HostAccess.explanation) }

@@ -2,6 +2,10 @@
 
 ## 未发布
 
+- Core 在 iPhone、iPad 和 Duo 上支持全屏直接触控与局部放大。进入全屏后在「更多」切换触控方式，在「用户偏好」启用放大镜。
+- iOS 和 Android 横屏直接触控采用通高侧栏。左侧触摸板，右侧左右键各占一半，悬浮工具栏避开两侧。iPhone 横屏保留灵动岛安全区。
+- Mac 和 Windows 上报右键拖动能力，旧被控端保留普通右击。补充触控坐标、侧栏布局和设置页边缘手势测试。
+
 - Windows Canvas 可单独授权共享 Claude Code 和 Antigravity 本地对话正文，默认关闭。支持只读分页、增量读取与常见凭据脱敏。感谢 [@Ysev7n](https://github.com/challmy/Sharkode/pull/70)。
 
 - 修复 iPhone 设置详情页从左边缘右滑超过返回距离、松手后仍停在当前页的问题（[#67](https://github.com/challmy/Sharkode/issues/67)）。
