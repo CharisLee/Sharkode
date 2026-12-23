@@ -1,5 +1,9 @@
 # 修改记录
 
+## 2026-12-23 · Windows Canvas 只读本地会话
+
+- Windows 宿主机 Canvas 新增只读本地会话：读取本机 Claude Code（`~/.claude/projects`）与 Antigravity（`~/.gemini/antigravity{,-cli}/brain`）的官方本地记录，在会话列表中显示标题、预览与状态（running/idle），并支持按 UUID 去重、过滤子代理/元数据/上下文压缩摘要。会话标记为只读，不提供发送、新建、中断或审批；输出前对 Bearer、API Key 与 password/token 赋值做脱敏；路径限制在允许根目录内并拒绝符号链接逃逸。
+
 ## 2026-12-23 · Android 直接触控和局部放大、Canvas 会话过滤
 
 - 采用 [@otaku-8bit 的 #64](https://github.com/challmy/Sharkode/pull/64) 并改为可选模式。在全屏「更多」切换触摸板或直接触控。点按定位、长按拖动，横屏为左侧触摸板和右侧鼠标键预留空间。配套桌面端支持按住右键拖动。松手、取消、失焦时释放，电脑端保留超时保护。
