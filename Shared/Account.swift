@@ -83,7 +83,7 @@ actor SignalTime {
 final class SignalGate {
     private var seen = [UUID:Double]()
     func accept(_ id:UUID, expires:Double, now:Double) -> Bool {
-        guard (now...now+60).contains(expires) else {return false}
+        guard expires.isFinite, now.isFinite, (now...now+60).contains(expires) else {return false}
         if seen.count >= 512 {seen = seen.filter { $0.value >= now }}
         guard seen.count < 8192, seen[id] == nil else {return false}
         seen[id] = expires
@@ -118,7 +118,11 @@ struct CloudAccount: Codable {
         UserDefaults.standard.set(value,forKey:privateRouteKey)
     }
     var serviceHost: String { SharkodeService.host(host, port: port) }
-    static let client = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+    static let client: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = 24
+        return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+    }()
 
     private var clockKey:String { "\(serviceHost):\(port)" }
     func signalNow() async -> Double {
