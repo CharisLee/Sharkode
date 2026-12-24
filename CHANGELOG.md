@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- Mac 端新增 `ProcessRunner` 子进程命令执行封装，运行期间并行排空 `stdout` 与 `stderr` 并限制保留字节上限，避免大输出写满管道导致假超时，并补充大输出、截断、取消与超时单次回调测试。
+
 - Canvas 支持从消息或输入框选取文字发往其他会话，保留原草稿与附件。发送结果不确定时只查询原请求。Windows 与 Mac 校验发送标识、目标和审批轮次。感谢 [@otaku-8bit](https://github.com/challmy/Sharkode/pull/73) 和 [@Ysev7n](https://github.com/challmy/Sharkode/pull/75)。
 - 全屏工具栏分开提供系统输入和电脑快捷键，更多菜单可调画质。Android 按设备分组显示运行通知，Apple 实时活动优先展示待回答、待审批任务。感谢 @otaku-8bit 的 [#65](https://github.com/challmy/Sharkode/pull/65) 和 [#72](https://github.com/challmy/Sharkode/pull/72)。
 - Windows Canvas 分别控制窗口摘要、本地历史、Claude Code 续聊与 ACP 访问。升级后请检查「连接与隐私」各项授权。保留 #70 的本地记录脱敏与读取限制。
