@@ -835,16 +835,22 @@ final class MacDesktop: DesktopIO {
 
     private func retireCapture() {
         captureRevision &+= 1
-        openingStream?.cancelOpening()
+        let opening = openingStream
+        opening?.cancelOpening()
         openingStream = nil
         releaseReading?.cancel()
         releaseReading = nil
         streamDisplay = nil
-        if let old = readingStream {
-            old.cancelOpening()
+        let old = readingStream
+        old?.cancelOpening()
+        readingStream = nil
+        if opening != nil || old != nil {
             let prior = stoppingReading
-            stoppingReading = Task { await prior?.value; await old.stop() }
-            readingStream = nil
+            stoppingReading = Task {
+                await prior?.value
+                if let opening { await opening.stop() }
+                if let old, old !== opening { await old.stop() }
+            }
         }
     }
 
@@ -2356,7 +2362,13 @@ private final class ReadingStream: NSObject, SCStreamOutput {
         weakDirect == PeerCapture.weakDirect && prioritizeFrames == PeerCapture.prioritizeFrames && paceVideo == PeerCapture.paceVideo &&
         compactVideo == PeerCapture.compactVideo && quality == PeerCapture.quality
     }
+    private final class SendableCodecBox: @unchecked Sendable {
+        let session: VTCompressionSession
+        init(_ session: VTCompressionSession) { self.session = session }
+    }
     private let codec: VTCompressionSession?
+    private let codecLock = NSLock()
+    private var codecInvalidated = false
     private let stream: SCStream
     private let captureQueue = DispatchQueue(label:"Sharkode.reading.frames", qos:.userInitiated)
     private let sourceFilter: SCContentFilter
@@ -2475,7 +2487,40 @@ private final class ReadingStream: NSObject, SCStreamOutput {
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue:captureQueue)
     }
 
-    deinit { if let codec { VTCompressionSessionInvalidate(codec) } }
+    deinit {
+        guard let codec else { return }
+        let shouldInvalidate = codecLock.withLock { () -> Bool in
+            guard !codecInvalidated else { return false }
+            codecInvalidated = true
+            return true
+        }
+        if shouldInvalidate {
+            VTCompressionSessionInvalidate(codec)
+        }
+    }
+
+    private enum CodecAccess {
+        case none
+        case active(VTCompressionSession)
+        case invalidated
+    }
+
+    private var hasActiveCodec: Bool {
+        guard codec != nil else { return false }
+        return codecLock.withLock { !codecInvalidated }
+    }
+
+    private func accessCodecOnCaptureQueue() -> CodecAccess {
+        guard let codec else { return .none }
+        return codecLock.withLock { codecInvalidated ? .invalidated : .active(codec) }
+    }
+
+    private func applyBitrateOnCaptureQueue(_ rate: Int) {
+        guard case .active(let codec) = accessCodecOnCaptureQueue() else { return }
+        guard VTSessionSetProperty(codec, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: rate)) == noErr else { return }
+        let limits = [idleDirect ? VideoPictureGate.burstBytes(rate) : rate / 5, 1] as CFArray
+        VTSessionSetProperty(codec, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
+    }
 
     @MainActor func expired(after time:Double) -> Bool {
         hasVideo && ProcessInfo.processInfo.systemUptime - time > (activating == nil ? 2 : 6)
@@ -2635,6 +2680,26 @@ private final class ReadingStream: NSObject, SCStreamOutput {
         await activating?.value
         try? stream.removeStreamOutput(self, type: .screen)
         try? await stream.stopCapture()
+        let box: SendableCodecBox? = await withCheckedContinuation { continuation in
+            captureQueue.async(execute: DispatchWorkItem { [weak self] in
+                guard let self, let codec = self.codec else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let claimed = self.codecLock.withLock { () -> Bool in
+                    guard !self.codecInvalidated else { return false }
+                    self.codecInvalidated = true
+                    return true
+                }
+                continuation.resume(returning: claimed ? SendableCodecBox(codec) : nil)
+            })
+        }
+        if let box {
+            await Task.detached(priority: .utility) {
+                VTCompressionSessionCompleteFrames(box.session, untilPresentationTimeStamp: .invalid)
+                VTCompressionSessionInvalidate(box.session)
+            }.value
+        }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -2667,7 +2732,12 @@ private final class ReadingStream: NSObject, SCStreamOutput {
 
     private func consume(_ sample: CMSampleBuffer, _ buffer: CVPixelBuffer) {
         let now = ProcessInfo.processInfo.systemUptime
-        if let codec {
+        switch accessCodecOnCaptureQueue() {
+        case .invalidated:
+            return
+        case .none:
+            break
+        case .active(let codec):
             // A nominal 60 Hz display can deliver just before the 1/60 boundary.
             // Sample with headroom, then cap by capture PTS (not callback arrival).
             let pts=sample.presentationTimeStamp.seconds
@@ -2792,12 +2862,11 @@ private final class ReadingStream: NSObject, SCStreamOutput {
             budget = directBudget.rate(compact:compactVideo, refresh:PeerCapture.refreshVideo || oversized,
                                        now:ProcessInfo.processInfo.systemUptime,manualRate:target,oversized:oversized,weak:weakDirect)
         }
-        if let codec, let rate = budget, appliedRate != rate {
-            if VTSessionSetProperty(codec,key:kVTCompressionPropertyKey_AverageBitRate,value:NSNumber(value:rate)) == noErr {
-                appliedRate = rate
-                let limits = [idleDirect ? VideoPictureGate.burstBytes(rate) : rate/5, 1] as CFArray
-                VTSessionSetProperty(codec,key:kVTCompressionPropertyKey_DataRateLimits,value:limits)
-            }
+        if hasActiveCodec, let rate = budget, appliedRate != rate {
+            appliedRate = rate
+            captureQueue.async(execute: DispatchWorkItem { [weak self] in
+                self?.applyBitrateOnCaptureQueue(rate)
+            })
         }
         if PeerCapture.refreshVideo { lock.withLock { refreshRequested=true } }
         let existing=samples(after:time)
