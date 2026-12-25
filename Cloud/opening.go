@@ -31,7 +31,7 @@ type openingState struct {
 	freezes          int
 }
 
-var openingPhases = []string{"start", "outcome", "attempt", "signal", "pair", "channel", "packet", "frame", "decode", "visible", "relayVisible", "cancel", "denied", "reconnect", "freeze", "timeout", "complete30", "renderUnknown", "thermal", "decodeError", "captureError", "noPacket", "frameIncomplete"}
+var openingPhases = []string{"start", "outcome", "attempt", "signal", "pair", "channel", "packet", "frame", "decode", "visible", "privateVisible", "relayVisible", "cancel", "denied", "reconnect", "freeze", "timeout", "complete30", "renderUnknown", "thermal", "decodeError", "captureError", "noPacket", "frameIncomplete"}
 var openingLimits = []int{100, 200, 300, 500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 13000, 16000, 20000, 30000, 60000, 120000}
 
 func (r openingReport) valid() bool {
@@ -277,7 +277,7 @@ func (g *gateway) countOpening(key, user string, r openingReport, now time.Time)
 	if event == "visible" {
 		m.live.directPicture(user, r.device, now)
 	}
-	if event == "visible" || event == "relayVisible" {
+	if event == "visible" || event == "privateVisible" || event == "relayVisible" {
 		if event == "visible" && o.seen["relayFirst"] && r.Ms >= o.shown {
 			count("promoted")
 			for _, limit := range openingLimits {
@@ -295,6 +295,8 @@ func (g *gateway) countOpening(key, user string, r openingReport, now time.Time)
 			if event == "relayVisible" {
 				o.seen["relayFirst"] = true
 				count("relayFirst")
+			} else if event == "privateVisible" {
+				count("privateFirst")
 			} else {
 				count("directFirst")
 				// Separate denominator so days containing legacy data do not

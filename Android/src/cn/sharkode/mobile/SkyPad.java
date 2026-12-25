@@ -15,7 +15,7 @@ final class SkyPad extends View {
     SkyPad(Main app,SkyTalk sky,boolean orb){
         super(app);this.app=app;this.sky=sky;this.orb=orb;
         symbol=app.getDrawable(app.drawableId(sky.pilot?"pilot_mark":"skydive_mark")).mutate();symbol.setTint(Color.WHITE);
-        fill.setColor(Color.BLACK);
+        fill.setColor(orb?0x22505c78:Color.BLACK);
         rim.setStyle(Paint.Style.STROKE);
         ink.setColor(Color.WHITE);ink.setTypeface(Typeface.create("sans-serif-medium",0));
         ink.setStrokeCap(Paint.Cap.ROUND);ink.setStrokeWidth(app.dp(2));
@@ -38,7 +38,7 @@ final class SkyPad extends View {
         float angle=animate?(android.os.SystemClock.uptimeMillis()%4000)*.09f:0;
         orbit.setRotate(angle-90,getWidth()/2f,mid);
         rim.getShader().setLocalMatrix(orbit);
-        if(animate)postInvalidateDelayed(33);
+        if(animate)postInvalidateOnAnimation();
         float inset=app.getResources().getDisplayMetrics().density*(sky.active?1.3f:.95f);
         box.set(inset,inset,getWidth()-inset,getHeight()-inset);
         rim.setShadowLayer(app.dp(4),0,0,sky.active?0x595856d6:0x245856d6);
@@ -49,9 +49,19 @@ final class SkyPad extends View {
         float width=ink.measureText(label);
         if(width>room){ink.setTextSize(ink.getTextSize()*room/width);width=room;}
         float gap=app.dp(sky.pilot?33:30);
-        float x=(getWidth()-width-gap)/2f;
+        float x=sky.continuous?app.dp(20):(getWidth()-width-gap)/2f;
         if(!orb)c.drawText(label,x+gap,mid-(ink.ascent()+ink.descent())*.5f,ink);
         c.save();c.translate(orb?getWidth()/2f:x+(gap-app.dp(10))/2,mid);
+        if(sky.continuous){
+            ink.setStrokeWidth(Math.max(1,app.dp(1.6f)));
+            float radius=app.dp(orb?15:17)*(1+.04f*sky.power);
+            for(int i=0;i<240;i++){
+                double y=1-2*i/239.,a=i*2.399963+Math.toRadians(angle)*1.5,r=Math.sqrt(1-y*y);
+                ink.setColor(Color.argb((int)(150+90*r*Math.sin(a)),155,164,255));
+                c.drawPoint((float)(radius*r*Math.cos(a)),(float)(radius*y),ink);
+            }
+            ink.setColor(Color.WHITE);ink.setStrokeWidth(app.dp(2));c.restore();return;
+        }
         float scale=1+sky.power*.38f;c.scale(scale,scale);
         if(sky.active){
             for(int i=-2;i<=2;i++){

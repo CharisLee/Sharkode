@@ -10,7 +10,7 @@ final class Fullscreen {
     private final Main app;
     private FrameLayout overlay;
     private InputDeck keys;
-    private View keyboardButton;
+    private View keyboardButton,phoneButton;
     boolean available(){return app.target!=null&&!app.target.isEmpty();}
     private boolean canControl(){return app.inputEnabled&&app.pointerPad&&!app.frame.isEmpty();}
     private LinearLayout buttons,bubble,actions;
@@ -24,10 +24,11 @@ final class Fullscreen {
         if(!active()||app.voiceDock.recording()||app.sky.active)return;
         menu=new PopupMenu(app,more);
         Menu items=menu.getMenu();
+        items.add(0,2,0,"画质    "+app.activeQuality());
         items.add(0,6,0,direct()?"切换为触摸板":"切换为直接触控").setEnabled(canControl());
         if(app.getPreferences(0).getBoolean("loupe",false))items.add(0,5,0,"局部放大");
         items.add(0,1,0,"文件传输");
-        items.add(0,2,1,"手机输入法").setEnabled(canControl());
+
         if(app.sky.available())items.add(0,3,2,app.sky.title()).setEnabled(canControl());
         items.add(0,4,3,app.speaker.enabled()?"关闭电脑声音":"收听电脑声音");
         menu.setOnMenuItemClickListener(item->{
@@ -48,7 +49,7 @@ final class Fullscreen {
                     app.temporaryNote("在画面上按住滑动查看，松手结束");
                     break;
                 case 1:app.files();break;
-                case 2:if(keys!=null)closeKeys();app.stage.editOnPhone();voiceChanged();break;
+                case 2:app.showQuality(null);break;
                 case 3:app.sky.toggle(more);break;
                 case 4:app.speaker.toggle();break;
             }
@@ -148,7 +149,7 @@ final class Fullscreen {
         boolean enabled=canControl();
         int visibility=enabled?View.VISIBLE:View.GONE;
         if(keyboardButton.getVisibility()!=visibility){
-            keyboardButton.setVisibility(visibility);
+            keyboardButton.setVisibility(visibility);phoneButton.setVisibility(visibility);
             microphone.setVisibility(visibility);
             if(!enabled){
                 if(keys!=null)toggleKeys();
@@ -439,7 +440,7 @@ final class Fullscreen {
         VoiceDock voice=app.voiceDock;
         boolean busy=voice.recording();
         if(busy&&keys!=null)closeKeys();
-        keyboardButton.setEnabled(!busy);more.setEnabled(!busy);
+        keyboardButton.setEnabled(!busy);phoneButton.setEnabled(!busy);more.setEnabled(!busy);
         String text=voice.preview();
         boolean visible=canControl()&&!skyMode&&keys==null&&(busy||!text.isEmpty());
         bubble.setVisibility(visible?View.VISIBLE:View.GONE);
@@ -578,7 +579,18 @@ final class Fullscreen {
         buttons.setBackground(glass(29));buttons.setElevation(app.dp(6));
         int inset=app.dp(5);buttons.setPadding(inset,inset,inset,inset);
         buttons.addView(handle(),app.dp(36),app.dp(48));
-        keyboardButton=app.iconButton(buttons,"keys","虚拟键盘",this::toggleKeys);
+        phoneButton=app.iconButton(buttons,"keys","手机输入法",()->{
+            if(!canControl()||app.voiceDock.recording())return;
+            app.haptic(buttons,HapticFeedbackConstants.CLOCK_TICK);
+            if(keys!=null)closeKeys();
+            app.stage.editOnPhone();voiceChanged();
+        });
+        TextView shortcuts=app.text(app.windowsHost?"Ctrl":"⌘",app.windowsHost?14:22);
+        shortcuts.setGravity(Gravity.CENTER);
+        shortcuts.setContentDescription("电脑快捷键");
+        shortcuts.setOnClickListener(v->{app.haptic(v,HapticFeedbackConstants.CLOCK_TICK);toggleKeys();});
+        buttons.addView(shortcuts,app.dp(44),app.dp(48));
+        keyboardButton=shortcuts;
         app.iconButton(buttons,"collapse_view","退出全屏",this::exit);
         more=app.text("•••",16);more.setContentDescription("更多操作");
         more.setOnClickListener(v->showMore());buttons.addView(more,app.dp(42),app.dp(48));speakerChanged();
@@ -616,6 +628,7 @@ final class Fullscreen {
     private void toggleKeys(){
         if(keys!=null){closeKeys();voiceChanged();return;}
         if(!canControl()||app.voiceDock.recording())return;
+        if(app.stage.editing())app.stage.dismissPhone();
         keys=new InputDeck(app,app.windowsHost,(kind,args)->{if(canControl())app.gesture(kind,args);},false);
         keys.setBackground(glass(22));keys.setClickable(true);
         overlay.addView(keys,new FrameLayout.LayoutParams(-2,-2,Gravity.LEFT|Gravity.TOP));
@@ -638,7 +651,7 @@ final class Fullscreen {
         if(keys!=null)closeKeys();
         if(app.voiceDock.recording())app.voiceDock.cancelRecording();
         app.sky.stop();
-        app.stage.fullscreen(null);overlay=null;keyboardButton=null;microphone=null;
+        app.stage.fullscreen(null);overlay=null;phoneButton=keyboardButton=null;microphone=null;
         buttons=bubble=actions=null;more=preview=hint=send=null;scroll=null;
         if(app.watching()&&!app.sky.enabled&&!app.keyboard)app.dock();
         for(int i=0;i<app.root.getChildCount();i++)app.root.getChildAt(i).setVisibility(View.VISIBLE);

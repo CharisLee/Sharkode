@@ -2,6 +2,11 @@
 
 ## 未发布
 
+- Canvas 支持从消息或输入框选取文字发往其他会话，保留原草稿与附件。发送结果不确定时只查询原请求。Windows 与 Mac 校验发送标识、目标和审批轮次。感谢 [@otaku-8bit](https://github.com/challmy/Sharkode/pull/73) 和 [@Ysev7n](https://github.com/challmy/Sharkode/pull/75)。
+- 全屏工具栏分开提供系统输入和电脑快捷键，更多菜单可调画质。Android 按设备分组显示运行通知，Apple 实时活动优先展示待回答、待审批任务。感谢 @otaku-8bit 的 [#65](https://github.com/challmy/Sharkode/pull/65) 和 [#72](https://github.com/challmy/Sharkode/pull/72)。
+- Windows Canvas 分别控制窗口摘要、本地历史、Claude Code 续聊与 ACP 访问。升级后请检查「连接与隐私」各项授权。保留 #70 的本地记录脱敏与读取限制。
+- 同步 Windows Pilot、Mac Pilot 实时语音、私有中转节点及客户端设置、管理后台统计与配套测试。自建节点配置见 [Relay](Relay/README.md)。
+
 - Core 在 iPhone、iPad 和 Duo 上支持全屏直接触控与局部放大。进入全屏后在「更多」切换触控方式，在「用户偏好」启用放大镜。
 - iOS 和 Android 横屏直接触控采用通高侧栏。左侧触摸板，右侧左右键各占一半，悬浮工具栏避开两侧。iPhone 横屏保留灵动岛安全区。
 - Mac 和 Windows 上报右键拖动能力，旧被控端保留普通右击。补充触控坐标、侧栏布局和设置页边缘手势测试。

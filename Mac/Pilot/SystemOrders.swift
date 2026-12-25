@@ -102,6 +102,8 @@ struct SystemOrder: Equatable {
         "然后", "接着", "再", "把", "将", "现在", "帮我", "给我", "我的", "这台", "电脑上", "电脑", "系统", "mac", "的",
         "输出",
       ])
+    s = s.replacingOccurrences(of: #"[,，](?:现在|目前)(?:是|处于)?静音(?:状态)?$"#,with:"",options:.regularExpression)
+    s = s.replacingOccurrences(of: #"^(调大|调高|开大|调小|调低|降低|提高|增加|减少)(?:电脑|系统)(?:的)?(?=音量|声音|亮度|屏幕亮度)"#, with:"$1", options:.regularExpression)
     if ["声音太小", "声音太小了", "听不清声音", "音量太小"].contains(s) { return Self(.sound, .adjust(10)) }
     if ["声音太大", "音量太大"].contains(s) { return Self(.sound, .adjust(-10)) }
     if ["屏幕太暗", "屏幕有点暗"].contains(s) { return Self(.light, .adjust(10)) }
@@ -147,6 +149,7 @@ struct SystemOrder: Equatable {
     }
     let up =
       ["调大", "调高", "开大", "提高", "增加", "加大", "升高", "上调", "大", "高", "加"]
+      + (explicit && t == .sound ? ["放大"] : [])
       + (t == .light ? ["调亮", "亮"] : [])
     let down =
       ["调小", "调低", "降低", "减少", "减小", "下调", "小", "低", "减"] + (t == .light ? ["调暗", "暗"] : [])

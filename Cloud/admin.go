@@ -522,7 +522,7 @@ func (g *gateway) adminHandler() http.Handler {
 			Previous *policy
 		}
 		p := &input.policy
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4000)).Decode(&input) != nil || (p.RelayMode != "" && p.RelayMode != "pro" && p.RelayMode != "off") || p.FileUploadDaily < 0 || p.FileUploadDaily > 1000000 || (p.FileUploadProOnly && p.FileUploadDaily != 0) || !p.Tasks.valid() || !validLimits(p.Free) || p.Member != unlimitedPro() {
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4000)).Decode(&input) != nil || !p.validPrivateLimits() || (p.RelayMode != "" && p.RelayMode != "pro" && p.RelayMode != "off") || p.FileUploadDaily < 0 || p.FileUploadDaily > 1000000 || (p.FileUploadProOnly && p.FileUploadDaily != 0) || !p.Tasks.valid() || !validLimits(p.Free) || p.Member != unlimitedPro() {
 			w.WriteHeader(400)
 			return
 		}
@@ -531,7 +531,7 @@ func (g *gateway) adminHandler() http.Handler {
 			if err != nil {
 				return err
 			}
-			if (input.Previous != nil && current != *input.Previous) || (input.Previous == nil && current.RelayMode != p.RelayMode) {
+			if (input.Previous != nil && current != *input.Previous) || (input.Previous == nil && (current.RelayMode != p.RelayMode || current.PrivateRelayMode != p.PrivateRelayMode || current.PrivateRelayFree != p.PrivateRelayFree || current.PrivateRelayPro != p.PrivateRelayPro)) {
 				return errConflict
 			}
 			if p.CustomTasks {
@@ -540,7 +540,7 @@ func (g *gateway) adminHandler() http.Handler {
 			if e := save(t, "settings", "policy", p); e != nil {
 				return e
 			}
-			return writeAudit(t, who(r).Name, "更新权益规则", "中转："+map[string]string{"": "所有账号", "pro": "仅 Pro", "off": "停用"}[p.RelayMode])
+			return writeAudit(t, who(r).Name, "更新权益规则", fmt.Sprintf("官方中转 %s，私有节点上限 免费 %d 台 / Pro %d 台", map[string]string{"": "所有账号", "pro": "仅 Pro", "off": "停用"}[p.RelayMode], p.privateLimit(false), p.privateLimit(true)))
 		})
 		if errors.Is(e, errConflict) {
 			http.Error(w, errConflict.Error(), 409)

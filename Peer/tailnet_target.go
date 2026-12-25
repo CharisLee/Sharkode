@@ -27,6 +27,9 @@ type tailnetTarget struct {
 // SetTailnetTarget belongs to a single paired viewer offer. Port zero uses
 // only UDP host ports from this answer, including late trickle updates.
 func (p *Link) SetTailnetTarget(address string, port int) error {
+	if p.privateOnly {
+		return errors.New("private relay only")
+	}
 	if !ValidTailnetTarget(address, port) || p.offered.Load() {
 		return errors.New("invalid tailnet target")
 	}

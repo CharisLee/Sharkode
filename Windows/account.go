@@ -75,6 +75,9 @@ func (p profile) postTimed(ctx context.Context, path string, v any, received *ti
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Sharkode-Meter", "1")
+	if strings.HasPrefix(path, "private-relay/") {
+		req.Header.Set("X-Sharkode-Client", "Windows/"+releaseVersion+"/"+releaseBuild)
+	}
 	if strings.HasSuffix(path, "/pull") {
 		req.Header.Set("X-Sharkode-Upload-Meter", "1")
 		req.Header.Set("X-Sharkode-Client", "Windows/"+releaseVersion+"/"+releaseBuild)

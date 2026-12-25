@@ -133,7 +133,7 @@ func TestSkyDirectDisplay(t *testing.T) {
 	args, _ := json.Marshal(object{"_0": uuid(), "_1": offer})
 	reply := s.signal(context.Background(), h, "https://127.0.0.1", map[string]json.RawMessage{"peerOffer": args})
 	state := reply["state"].(object)["_0"].(object)
-	if state["remoteMicrophone"] != true || v.Accept(state["peerAnswer"].(string)) != nil || !v.Ready(5000) || v.OpenMic() != nil {
+	if state["remotePilot"] != true || state["remoteMicrophone"] != true || v.Accept(state["peerAnswer"].(string)) != nil || !v.Ready(5000) || v.OpenMic() != nil {
 		t.Fatal("P2P handshake")
 	}
 	selectTarget := func(target string) {
@@ -164,6 +164,14 @@ func TestSkyDirectDisplay(t *testing.T) {
 		}
 	}
 	selectTarget(mainDisplay)
+	send(20, 25)
+	h.sky.pilot.enable(pilotTestConfig(), "test")
+	send(20, 21)
+	send(31, 32)
+	send(1, 4)
+	if err := v.SendMic(skyMsg(24, 1)); err != nil {
+		t.Fatal(err)
+	}
 	send(1, 4)
 	h.sky.set(true)
 	send(1, 2)

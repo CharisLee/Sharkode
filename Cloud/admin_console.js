@@ -155,7 +155,7 @@ function orderDetails(r) {
   return fields.map(([label,value])=>'<span>'+label+' <code>'+esc(value)+'</code></span>').join("");
 }
 async function purchaseHistory(box,user,page=1) {
-  box.textContent="正在读取交易记录…";
+  box.innerHTML=loadingPanel("正在读取交易记录…");
   try {
     const args=new URLSearchParams({owner:user,source:"all",sort:"purchase",page,pageSize:10});
     const {rows,total,summary}=await request("records/transactions?"+args);
@@ -246,7 +246,7 @@ function records(kind) {
     }
     const current=()=>section===kind&&version===listing;
 
-    $("#record-rows").setAttribute("aria-busy","true");msg("");
+    loadTable($("#record-rows"));$("#record-rows").setAttribute("aria-busy","true");msg("");
     try {
       const out=await request("records/"+kind+"?"+args);
       if(!current())return;
@@ -348,7 +348,7 @@ function records(kind) {
 async function loadRows() {
   const token = ++listing,
     params = new URLSearchParams({ q: accountQuery, status: filter, page: String(page),pageSize:pagerSize("accounts"),sort:accountSort,source:memberSource,from:registeredFrom,to:registeredTo });
-  $("#rows").setAttribute("aria-busy", "true");
+  loadTable($("#rows"));$("#rows").setAttribute("aria-busy", "true");
   try {
     const s = await request("accounts?" + params);
     if (token !== listing || section !== "accounts") return;
@@ -383,10 +383,18 @@ async function loadRows() {
     accountPager(page,s.Total);
     msg("");
   } catch (e) {
-    if (token === listing && section === "accounts") msg(e.message);
+    if (token === listing && section === "accounts") { $("#rows .sk-row")?.remove(); msg(e.message); }
   } finally {
     if (token === listing && section === "accounts") $("#rows").removeAttribute("aria-busy");
   }
+}
+function loadingPanel(label){
+  return '<div class="sk-panel" role="status" aria-label="'+esc(label)+'"><i></i><i></i><i></i><i></i></div>';
+}
+function loadTable(body){
+  if(body.rows.length)return;
+  const columns=body.closest('table').tHead.rows[0].cells.length;
+  body.innerHTML='<tr class="sk-row"><td colspan="'+columns+'">'+loadingPanel("正在加载列表")+'</td></tr>';
 }
 function accounts() {
   $("#view").innerHTML =
@@ -582,7 +590,7 @@ async function openAccount(name,panel="summary") {
   const version = ++detailVersion;
   selected = name;
   $("#detail-title").textContent = name;
-  $("#profile").textContent = "正在读取账号…";
+  $("#profile").innerHTML=loadingPanel("正在读取账号…");
   $("#detail-note").textContent = "";
   if (!$("#detail").open) $("#detail").showModal();
   try {
@@ -748,8 +756,8 @@ function policy(s) {
   const modes={"":"所有用户可用",pro:"仅 Pro 会员可用",off:"所有用户禁用"};
   const relay=document.createElement("section");
   relay.className="panel";
-  relay.innerHTML='<h2>智能中转</h2><p>优先尝试直连。仅在直连不可用时，允许以下账号通过服务器传输画面。</p>'+
-    Object.entries(modes).map(([value,title])=>'<label class="relay-choice"><input type="radio" name="relayMode" value="'+value+'"><span>'+title+'<small>'+({"":"保持当前兼容性，所有账号均可回退。",pro:"免费账号只能直连。订阅、永久和获赠的有效 Pro 均可中转。",off:"直连失败时，所有账号均无法查看远程画面。"}[value])+'</small></span></label>').join("")+
+  relay.innerHTML='<h2>官方画面中转</h2><p>官方画面中转权限与用户自建节点分别设置。</p>'+
+    Object.entries(modes).map(([value,title])=>'<label class="relay-choice"><input type="radio" name="relayMode" value="'+value+'"><span>'+title+'<small>'+({"":"保持当前兼容性，所有账号均可回退。",pro:"仅有效 Pro 可使用官方中转，独立设置私有节点权限。",off:"所有账号停用官方中转，仍可直连或使用获准的私有节点。"}[value])+'</small></span></label>').join("")+
     '<p>只限制画面。登录、绑定、直连协商和控制指令保持可用。旧版可能反复重连，两端均为旧版的未标记截图可能仍有流量。</p>';
   const save=rules.querySelector("button.primary");
   rules.insertBefore(relay,save);
@@ -758,6 +766,27 @@ function policy(s) {
   sky.className="panel";
   sky.innerHTML='<h2>Skydive 实时传音</h2><label class="toggle"><input type="checkbox" id="SkydiveProOnly">Skydive 实时传音仅限 Pro</label><p>关闭时，所有账号均可使用。开启后，仅 Pro 会员可以进入实时传音。普通语音指令不受影响。</p><p>手机端须支持此策略。安卓从 0.8.47 起支持，旧版客户端不受此限制。</p>';
   rules.insertBefore(sky,save);
+  const nodePolicy=document.createElement("section");
+  nodePolicy.className="node-policy";
+  nodePolicy.innerHTML='<h2>私有中转</h2><p>用户自备服务器，按账号限制可绑定的节点数。每次连接只使用选中的一台。</p>';
+  relay.append(nodePolicy);
+  const nodeTiers=["Free","Pro"].map((tier,i)=>{
+    const title=i?"Pro 会员":"免费用户",key="PrivateRelay"+tier;
+    const oldOn=!["off",i?"free":"pro"].includes(config.PrivateRelayMode);
+    const oldLimit=config[key]||(i?16:1);
+    const row=document.createElement("div");
+    row.className="node-tier";
+    row.innerHTML='<label><input type="checkbox" role="switch">'+title+'</label>'+
+      '<label>每个账号<input type="number" min="1" max="100" step="1" required aria-label="'+title+'私有节点上限">台</label>';
+    const [on,limit]=row.querySelectorAll("input");
+    on.checked=oldOn;
+    limit.value=oldLimit;
+    on.onchange=()=>{if(!on.checked&&!limit.validity.valid)limit.value=oldLimit;limit.disabled=!on.checked;};
+    on.onchange();
+    nodePolicy.append(row);
+    return {title,key,on,limit,oldOn,oldLimit};
+  });
+  nodePolicy.insertAdjacentHTML("beforeend","<p>每组可设 1–100 台。调低上限后按绑定顺序保留可用节点，超出的配置不删除。停用后不再签发新凭证，已建立的连接可能继续。</p>");
   const panels=Array.from(rules.querySelectorAll(":scope > section"));
   const quotaPanel=document.createElement("div");
   rules.prepend(quotaPanel);
@@ -839,6 +868,15 @@ function policy(s) {
         body[g][k] = $("#" + g + k + "All").checked ? -1 : Number($("#" + g + k).value);
     }
     const differences=[];
+    const [freeOn,proOn]=nodeTiers.map(t=>t.on.checked);
+    body.PrivateRelayMode=freeOn?(proOn?"":"free"):(proOn?"pro":"off");
+    for(const {title,key,on,limit,oldOn,oldLimit} of nodeTiers){
+      const n=limit.valueAsNumber;
+      if(!Number.isInteger(n)||n<1||n>100){showPolicyTab("relay");msg("每个账号可设 1–100 台私有节点");return}
+      body[key]=n;
+      const format=(enabled,value)=>enabled?value+" 台":"停用（保留 "+value+" 台）";
+      if(on.checked!==oldOn||n!==oldLimit)differences.push([title+" · 私有中转",format(oldOn,oldLimit),format(on.checked,n)]);
+    }
     body.RelayMode=rules.elements.relayMode.value;
     if(body.RelayMode!==(config.RelayMode||""))differences.push(["智能中转",modes[config.RelayMode||""],modes[body.RelayMode]]);
     body.CustomTasks=true;body.Tasks={};body.TaskRemindersProOnly=all.checked;
@@ -929,7 +967,7 @@ function mailPanel(data) {
     event.preventDefault();
     const title=form.elements.title.value.trim(), body=form.elements.body.value.trim();
     if(!title || !body)return;
-    const current=++generation,id=crypto.randomUUID();review.textContent="正在生成邮件预览…";
+    const current=++generation,id=crypto.randomUUID();review.innerHTML=loadingPanel("正在生成邮件预览…");
     let preview,fresh;
     try{[preview,fresh]=await Promise.all([request("mail/preview",{title,body}),request("mail")])}catch(e){if(current===generation)review.textContent=e.message;return}
     if(current!==generation)return;
@@ -977,7 +1015,7 @@ async function route() {
     accounts();
     return;
   }
-  $("#view").textContent = "正在载入…";
+  $("#view").innerHTML=loadingPanel("正在载入…");
   try {
     if(section==="friends"){
       const data=await request("friends");
@@ -1088,7 +1126,7 @@ async function friendsPanel() {
   box.className="panel";
   box.style.marginTop="24px";
   box.id="friend-settings";anchor.after(box);
-  box.textContent="正在读取好友邀请…";
+  box.innerHTML=loadingPanel("正在读取好友邀请…");
   async function refresh(){
     try{
       const {rules:p,list}=await request("friends");

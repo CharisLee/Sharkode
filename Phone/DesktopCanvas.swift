@@ -832,7 +832,12 @@ struct ManualGlassPad: View {
                 if case let .padRelative(kind,_,_)=next, ["dragDown","dragDownTo","rightDown","rightDownTo"].contains(kind) {input.dragging=true}
                 await model.act(next,displayed:model.snapshot)
                 if workerID==input.workerID,case .padRelative("dragUp",_,_)=next {input.dragging=false}
-                if !model.error.isEmpty {input.queue.removeAll();stopCommand();return}
+                guard workerID == input.workerID else { return }
+                if !model.error.isEmpty {
+                    if input.dragging { cancelPad() }
+                    else { input.queue.removeAll();stopCommand() }
+                    return
+                }
             }
         }
     }

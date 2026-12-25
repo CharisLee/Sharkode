@@ -23,7 +23,8 @@ func unlimitedPro() limits           { return limits{-1, -1, -1} }
 
 type limits struct{ Daily, Period, Devices int }
 type policy struct {
-	RelayMode                               string
+	PrivateRelayFree, PrivateRelayPro       int
+	RelayMode, PrivateRelayMode             string
 	FullscreenProOnly, SkydiveProOnly       bool
 	FileUploadDaily                         int
 	CustomTasks, PrivacyProOnly             bool

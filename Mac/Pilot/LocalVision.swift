@@ -134,13 +134,17 @@ enum LocalVision {
 // Locate a unique toolbar field once, in the frame used to plan the click.
 // A blinking caret or any other pixel transition is unnecessary.
 enum SearchField {
-  static func requested(_ goal: String) -> Bool {
+  private static func safeSearch(_ goal:String)->Bool {
     guard !Spoken.negated(goal),
       ![
         "别搜", "不搜", "不用搜", "不查找", "不要", "别查", "do not", "don’t", "don't", "密码", "验证码", "密钥", "口令",
         "password", "token", "secret",
       ].contains(where: goal.lowercased().contains)
     else { return false }
+    return true
+  }
+  static func requested(_ goal: String) -> Bool {
+    guard safeSearch(goal) else{return false}
     return ["搜", "查找", "检索", "帮我找", "找一下", "search", "look up", "find "].contains(
       where: goal.lowercased().contains)
   }
@@ -168,8 +172,8 @@ enum SearchField {
     else { return nil }
     return query
   }
-  static func permits(_ text: String, goal: String) -> Bool {
-    guard requested(goal), Command.allowedTyping(text),
+  static func permits(_ text: String, goal: String, modelSearch:Bool=false) -> Bool {
+    guard (modelSearch ? safeSearch(goal) : requested(goal)), Command.allowedTyping(text),
       text.contains(where: { $0.isLetter || $0.isNumber }), !Command.trim(text).isEmpty,
       text.utf16.count <= 64, text == text.trimmingCharacters(in: .whitespaces),
       !text.contains("@"), !text.contains("://"),

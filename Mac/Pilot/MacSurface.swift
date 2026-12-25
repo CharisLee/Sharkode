@@ -96,6 +96,7 @@ import Carbon.HIToolbox
     throw LabError("已点击确认，窗口还在处理，未重复操作")
   }
 
+  private var searchGoal:String {userGoal}
   private var search: SearchFocus?
   private var searchWritten = false
   private static func activity() -> [UInt32] {
@@ -112,7 +113,7 @@ import Carbon.HIToolbox
     else { throw LabError("搜索框焦点已变化，已停止。") }
   }
   private func enterSearch(_ text: String, focus: SearchFocus) async throws {
-    guard !searchWritten, SearchField.permits(text, goal: userGoal) else {
+    guard !searchWritten, SearchField.permits(text, goal: searchGoal) else {
       throw LabError("未能核对原指令中的搜索词，未输入。")
     }
     try checkSearch(focus)
@@ -138,7 +139,7 @@ import Carbon.HIToolbox
     return ["搜索", "搜索框", "查找", "search", "find"].contains(name)
   }
   private func replaceNativeSearch(_ text: String) async throws -> Bool {
-    guard SearchField.permits(text, goal: userGoal), !searchWritten, !IsSecureEventInputEnabled(),
+    guard SearchField.permits(text, goal: searchGoal), !searchWritten, !IsSecureEventInputEnabled(),
       let field = AX.element(driver.root, kAXFocusedUIElementAttribute), Self.searchEditor(field),
       let parent = AX.element(field, kAXWindowAttribute), CFEqual(parent, driver.window),
       let prior = AX.attr(field, kAXValueAttribute) as? String
@@ -202,7 +203,7 @@ import Carbon.HIToolbox
   }
 
   func searchOnce(_ query: String) async throws -> String? {
-    guard withImage, SearchField.permits(query, goal: userGoal), !IsSecureEventInputEnabled() else {
+    guard withImage, SearchField.permits(query, goal: searchGoal), !IsSecureEventInputEnabled() else {
       return nil
     }
     guard !searchWritten else { return nil }
@@ -956,6 +957,19 @@ import Carbon.HIToolbox
     return result
   }
 
+  // The realtime model chose keyboard events, not an AX field edit. Web
+  // canvases often have no AX editor at all. Never redirect to another field.
+  func liveType(_ text:String) async throws {
+    try ready()
+    let target=driver
+    try await target.sendCharacters(text) {
+      try self.ready()
+      guard self.driver === target, !IsSecureEventInputEnabled() else {
+        throw Reobserve(reason:"目标已变化或正在安全输入，未确认输入结果")
+      }
+    }
+  }
+
   private func inputTarget(in frame: PilotFrame) async throws -> AXUIElement {
     // Focus often arrives a few run-loop iterations after a click.
     for delay in [0, 45, 90] {
@@ -1111,7 +1125,7 @@ import Carbon.HIToolbox
       let p = try WindowRef.point(x, y, in: driver.ref.box)
       let box = driver.ref.box
       var toolbarSearch = false
-      if !searchWritten, SearchField.requested(userGoal), let image = frame.image,
+      if !searchWritten, SearchField.requested(searchGoal), let image = frame.image,
         let input = try await SearchField.toolbar(image)
       {
         let dx = p.x - (box.minX + input.x * box.width)
@@ -1196,7 +1210,7 @@ import Carbon.HIToolbox
       if current.isEmpty && role == "AXCell" { current = Self.headerText(expected.obj) ?? "" }
       guard current == expected.name,
         AX.attr(expected.obj, kAXEnabledAttribute) as? Bool != false,
-        (try? PilotAX.frame(expected.obj, limit: 32768)) == expected.rect,
+        let bounds=try? PilotAX.frame(expected.obj,limit:32768),bounds.contains(point),
         CFEqual(hit, expected.obj) || Self.belongs(hit, to: expected.obj)
       else { throw Reobserve(reason: "原控件已移动或被替换，未点击") }
     }

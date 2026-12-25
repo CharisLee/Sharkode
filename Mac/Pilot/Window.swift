@@ -183,8 +183,38 @@ struct WindowRef: Identifiable, Equatable {
     return dialog
   }
 
+  // Only realtime surfaces may use the single-window fallback. On some
+  // accessibility tree rebuilds AXFocusedWindow is briefly unavailable.
+  var realtimeBinding=false
+  // A background accessory can own activation while its parent owns the front window.
+  static func companionOwner(_ front:NSRunningApplication)->WindowRef? {
+    guard front.activationPolicy == .accessory,let helper=front.bundleIdentifier,
+          let top=WindowRef.list(includingProtected:true).first,WindowRef.supported(top.bundle),
+          helper.hasPrefix(top.bundle+"."), top.pid != front.processIdentifier else{return nil}
+    let rows=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],0) as? [[String:Any]] ?? []
+    guard let first=rows.first(where:{$0[kCGWindowLayer as String] as? Int == 0}),
+          first[kCGWindowNumber as String] as? CGWindowID == top.id else{return nil}
+    return top
+  }
+  var companionActive:Bool {
+    guard realtimeBinding,let front=NSWorkspace.shared.frontmostApplication else{return false}
+    return Self.companionOwner(front)==ref
+  }
+  func prepareLiveInput() async throws {
+    guard !app.isActive,companionActive else{return}
+    try Task.checkCancellation()
+    _ = app.activate(options:[])
+    for _ in 0..<10 where !app.isActive {try await Task.sleep(for:.milliseconds(30))}
+    guard app.isActive, valid() else {throw Reobserve(reason:"前台正在切换，请观察新图。")}
+  }
   func valid() -> Bool {
-    !app.isTerminated && app.isActive && (try? AX.frame(window, limit: 32768)) == ref.box
+    if realtimeBinding, app.isActive, !app.isTerminated, Self.sheets(window).isEmpty,
+       (try? AX.frame(window,limit:32768)) == ref.box,
+       Self.element(root,kAXFocusedWindowAttribute) == nil,
+       WindowRef.list().filter({$0.pid == ref.pid}) == [ref],
+       let wins=Self.attr(root,kAXWindowsAttribute) as? [AXUIElement],
+       wins.count==1,CFEqual(wins[0],window) {return true}
+    return !app.isTerminated && (app.isActive || companionActive) && (try? AX.frame(window, limit: 32768)) == ref.box
       && Self.element(root, kAXFocusedWindowAttribute).map { CFEqual($0, window) } == true
       && Self.sheets(window).isEmpty
       && WindowRef.list().first(where: { $0.pid == ref.pid }) == ref
@@ -536,6 +566,37 @@ struct WindowRef: Identifiable, Equatable {
     PilotEvent.log("click.surface")
     try Task.checkCancellation()
   }
+  // The model owns the hit point. Check window ownership, never infer an AX control.
+  func livePointer(_ point:CGPoint,verb:String) async throws {
+    func validate() throws {
+      try Task.checkCancellation()
+      guard valid(),ref.box.contains(point),exposed(point),!IsSecureEventInputEnabled(),
+        NSEvent.pressedMouseButtons==0,
+        CGEventSource.flagsState(.hidSystemState).intersection([.maskCommand,.maskControl,.maskAlternate,.maskShift]).isEmpty
+      else {throw Reobserve(reason:"画面或输入状态已变化，请参考新图。")}
+    }
+    let right=verb=="right"
+    func event(_ type:CGEventType,_ count:Int) throws -> CGEvent {
+      guard let e=CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:point,mouseButton:right ? .right:.left)
+      else {throw LabError("未能创建鼠标事件")}
+      e.flags=[]
+      e.setIntegerValueField(.mouseEventClickState,value:Int64(count))
+      return e
+    }
+    try validate()
+    try event(.mouseMoved,0).post(tap:.cghidEventTap)
+    if verb=="move" {return}
+    for count in 1...(verb=="double" ? 2:1) {
+      try await Task.sleep(for:.milliseconds(count==1 ? 25:55))
+      try validate()
+      let up=try event(right ? .rightMouseUp:.leftMouseUp,count)
+      try event(right ? .rightMouseDown:.leftMouseDown,count).post(tap:.cghidEventTap)
+      try? await Task.sleep(for:.milliseconds(28))
+      up.timestamp=DispatchTime.now().uptimeNanoseconds
+      up.post(tap:.cghidEventTap)
+    }
+    try Task.checkCancellation()
+  }
   func drag(_ start: CGPoint, _ end: CGPoint) async throws {
     func validate(_ point: CGPoint) throws {
       try Task.checkCancellation()
@@ -765,4 +826,109 @@ struct PilotCapture {
     guard try Data(contentsOf: url) == data else { throw LabError("未能核对已保存的截图") }
     return url
   }
+}
+
+import ScreenCaptureKit
+import CoreImage
+import Carbon.HIToolbox
+
+final class PilotDisplayStream:NSObject,SCStreamOutput,SCStreamDelegate,@unchecked Sendable {
+    private let ci=CIContext(options:[.cacheIntermediates:false])
+    private var stream:SCStream?
+    let frames:AsyncStream<Data>
+    private let sink:AsyncStream<Data>.Continuation
+    let display=CGMainDisplayID()
+    let bounds=CGDisplayBounds(CGMainDisplayID())
+    override init(){
+        (frames,sink)=AsyncStream.makeStream(bufferingPolicy:.bufferingNewest(1))
+        super.init()
+    }
+    func start() async throws {
+        let content=try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly:false)
+        guard let monitor=content.displays.first(where:{$0.displayID==display}) else{throw LabError("没有主屏幕")}
+        let skip=content.applications.filter{$0.processID==getpid() || !WindowRef.supported($0.bundleIdentifier)}
+        let filter=SCContentFilter(display:monitor,excludingApplications:skip,exceptingWindows:[])
+        let cfg=SCStreamConfiguration()
+        cfg.width=1280;cfg.height=Int((1280*bounds.height/bounds.width/2).rounded())*2
+        cfg.minimumFrameInterval=CMTime(value:1,timescale:4);cfg.queueDepth=3;cfg.showsCursor=true
+        let s=SCStream(filter:filter,configuration:cfg,delegate:self)
+        try s.addStreamOutput(self,type:.screen,sampleHandlerQueue:DispatchQueue(label:"shark.pilot.rtc.frame",qos:.userInitiated))
+        try await s.startCapture()
+        stream=s
+        if Task.isCancelled {stop();throw CancellationError()}
+    }
+    func stop(){sink.finish();if let s=stream{stream=nil;Task{try? await s.stopCapture()}}}
+    func stream(_ stream:SCStream,didStopWithError error:Error){sink.finish()}
+    func stream(_ stream:SCStream,didOutputSampleBuffer sample:CMSampleBuffer,of type:SCStreamOutputType){
+        guard type == .screen,sample.isValid,let pixel=sample.imageBuffer,
+              let meta=(CMSampleBufferGetSampleAttachmentsArray(sample,createIfNecessary:false) as? [[SCStreamFrameInfo:Any]])?.first,meta[.status] as? Int == SCFrameStatus.complete.rawValue else{return}
+        if display != CGMainDisplayID() || bounds != CGDisplayBounds(display){sink.finish();return}
+        autoreleasepool{
+            let image=CIImage(cvPixelBuffer:pixel)
+            if let bytes=ci.jpegRepresentation(of:image,colorSpace:CGColorSpace(name:CGColorSpace.sRGB)!,options:[kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption:0.82]){
+                sink.yield(bytes)
+            }
+        }
+    }
+}
+@MainActor enum PilotMainDisplay {
+    static func snapshot() async throws ->Data {
+        let list=try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly:false)
+        guard let screen=list.displays.first(where:{$0.displayID==CGMainDisplayID()}) else{throw LabError("主屏幕不可用")}
+        let skip=list.applications.filter{$0.processID==getpid() || !WindowRef.supported($0.bundleIdentifier)}
+        let filter=SCContentFilter(display:screen,excludingApplications:skip,exceptingWindows:[])
+        let cfg=SCStreamConfiguration();cfg.width=1280;cfg.height=Int((1280*screen.frame.height/screen.frame.width).rounded());cfg.showsCursor=true
+        let image=try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:cfg)
+        guard let data=NSBitmapImageRep(cgImage:image).representation(using:.png,properties:[:]) else{throw LabError("主屏幕截图失败")}
+        return data
+    }
+    static func pointer(_ verb:String,_ value:String,in bounds:CGRect) async throws {
+        try Task.checkCancellation()
+        guard bounds==CGDisplayBounds(CGMainDisplayID()),!IsSecureEventInputEnabled(),NSEvent.pressedMouseButtons==0,
+              CGEventSource.flagsState(.hidSystemState).intersection([.maskCommand,.maskControl,.maskAlternate,.maskShift]).isEmpty
+        else {throw Reobserve(reason:"显示器或键鼠状态已变化，请根据新画面继续")}
+        let args=value.split(separator:",").map{String($0).trimmingCharacters(in:.whitespaces)}
+        func point(_ input:String)throws->CGPoint{
+            guard let xy=LiveTools.coordinates(input) else{throw LabError("请用整屏千分比 x,y")}
+            return try WindowRef.point(xy[0],xy[1],in:bounds)
+        }
+        func allowed(_ p:CGPoint)throws {
+            try Task.checkCancellation()
+            guard bounds==CGDisplayBounds(CGMainDisplayID()),!IsSecureEventInputEnabled() else{throw CancellationError()}
+            if let w=WindowRef.list(includingProtected:true).first(where:{$0.box.contains(p)}),!WindowRef.supported(w.bundle){throw LabError("受保护窗口需要手动处理")}
+        }
+        if verb=="scroll" {
+            guard [1,4].contains(args.count),["up","down"].contains(args[0]) else{throw LabError("请给滚动方向")}
+            let p=try point(args.count==1 ? "500,500":args[1]+","+args[2])
+            try allowed(p)
+            let scale=args.count==4 ? Int(args[3]) ?? 40:40
+            try WindowDriver.wheel(at:p,delta:(args[0]=="up" ? 1:-1)*Int(bounds.height*CGFloat(min(100,max(1,scale)))/100)).post(tap:.cghidEventTap)
+            return
+        }
+        let drag=verb=="drag",right=verb=="right"
+        let start=try point(drag ? args.prefix(2).joined(separator:","):value)
+        let end=try drag ? point(args.dropFirst(2).joined(separator:",")):start
+        try allowed(start);try allowed(end)
+        func event(_ type:CGEventType,_ p:CGPoint,_ count:Int)throws->CGEvent {
+            guard let e=CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:p,mouseButton:right ? .right:.left) else{throw LabError("鼠标事件生成失败")}
+            e.flags=[];e.setIntegerValueField(.mouseEventClickState,value:Int64(count));return e
+        }
+        try event(.mouseMoved,start,0).post(tap:.cghidEventTap)
+        if verb=="move"{return}
+        for n in 1...(verb=="double" ? 2:1){
+            try await Task.sleep(for:.milliseconds(n==1 ? 24:55))
+            try allowed(start)
+            let up=try event(right ? .rightMouseUp:.leftMouseUp,start,n)
+            try event(right ? .rightMouseDown:.leftMouseDown,start,n).post(tap:.cghidEventTap)
+            defer {up.timestamp=DispatchTime.now().uptimeNanoseconds;up.post(tap:.cghidEventTap)}
+            if drag{
+                for i in 1...16{
+                    try await Task.sleep(for:.milliseconds(15))
+                    let t=CGFloat(i)/16,p=CGPoint(x:start.x+(end.x-start.x)*t,y:start.y+(end.y-start.y)*t)
+                    try allowed(p)
+                    try event(.leftMouseDragged,p,1).post(tap:.cghidEventTap);up.location=p
+                }
+            }else{try await Task.sleep(for:.milliseconds(26))}
+        }
+    }
 }

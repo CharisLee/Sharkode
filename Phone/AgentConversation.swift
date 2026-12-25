@@ -98,8 +98,6 @@ private struct StationActionStyle: ButtonStyle {
   var effectiveModel: ChatModelChoice? {
     selected ?? models.first { $0.id == configuredModel }
   }
-  fileprivate var prepared = [String:[ReplyBlock]]()
-  private var entered = ContinuousClock.now
   private var storedDraft = false
   @Published private(set) var restoring = false
   @Published var selected: ChatModelChoice?
@@ -253,9 +251,13 @@ private struct StationActionStyle: ButtonStyle {
   @Published var watching = false
   @Published var arming = false
   private var revision: String?
+  fileprivate private(set) var eventCursor: String?
+  fileprivate private(set) var readingSuffix = false
+  private var needsSnapshot = false
   private var updateSerial = 0
+  @Published private(set) var windowsHost = false
   private var instance: UUID?
-  private var epoch = UUID()
+  fileprivate private(set) var epoch = UUID()
   private var key = ""
   private var watchKey: String { room.map { ChatCall.watch($0.id) } ?? "" }
   private var device: String { model.pairing?.device?.uuidString.lowercased() ?? "" }
@@ -273,7 +275,8 @@ private struct StationActionStyle: ButtonStyle {
     guard current == epoch, model.pairing?.device == pairing.device, !Task.isCancelled else {
       throw CancellationError()
     }
-    guard let page = result.agentPage else { throw LinkError("请更新 Mac 端并在连接与隐私中开启自动发现。") }
+    guard let page = result.agentPage else { throw LinkError("请更新电脑端并在「连接与隐私」中开启会话共享。") }
+    windowsHost = (result.hostPlatform ?? model.snapshot?.hostPlatform) == "windows"
     instance = result.instance
     return page
   }
@@ -294,7 +297,6 @@ private struct StationActionStyle: ButtonStyle {
     answers.removeAll(); flight = nil; textOrigin = .zero
     save()
     clearFiles()
-    prepared.removeAll()
     storedDraft = false
     restoring = false
     configuredModel = nil
@@ -318,6 +320,9 @@ private struct StationActionStyle: ButtonStyle {
     pending = nil
     uncertain = false
     revision = nil
+    eventCursor = nil
+    readingSuffix = false
+    needsSnapshot = false
     watchOptions = []
     watching = false
     arming = false
@@ -328,7 +333,6 @@ private struct StationActionStyle: ButtonStyle {
   }
   func open(_ item: ChatThread) {
     if room != nil { leave() }
-    entered = .now
     epoch = UUID()
     loading = false
     error = ""
@@ -384,7 +388,8 @@ private struct StationActionStyle: ButtonStyle {
         guard current == epoch, !Task.isCancelled else { return }
         result += cleaned
         cursor = data.cursor
-        if threads.isEmpty { threads = result }
+        if request.cursor == nil && !windows.isEmpty { threads = result + windows }
+        else if threads.isEmpty { threads = result }
         guard let after = data.cursor, visited.insert(after).inserted else { break }
         request = ChatCall(op: .list, cursor: after)
       } while true
@@ -394,7 +399,7 @@ private struct StationActionStyle: ButtonStyle {
         if let found = threads.first(where: { ChatCall.watch($0.id) == focus }) {
           open(found)
         } else {
-          error = "此对话可能已归档，或所在项目不在 Mac 的共享范围内。"
+          error = "此对话可能已归档，或所在项目不在电脑的共享范围内。"
         }
       }
     } catch { if epoch == current && !Task.isCancelled { self.error = error.localizedDescription } }
@@ -423,24 +428,36 @@ private struct StationActionStyle: ButtonStyle {
     do {
       if let pending, !uncertain {
         let receipt = try await call(ChatCall(op: .receipt, thread: item.id, id: pending)).receipt
+        guard self.pending == pending, serial == updateSerial else { return }
         if receipt == "accepted" { delivered() }
         else if receipt == "rejected" { unlock() }
         else if receipt != "pending" { uncertain = true }
       }
       var q = ChatCall(op: .read, thread: item.id)
+      q.offsets = [:]
       if older {
         q.before = lines.first?.id
       } else {
         q.revision = revision
-        q.offsets = Dictionary(
-          uniqueKeysWithValues: lines.suffix(20).map { ($0.id, ChatPosition($0.text)) })
+        if !needsSnapshot && pending == nil { q.eventCursor = eventCursor }
+        if !needsSnapshot { q.offsets = Dictionary(
+          uniqueKeysWithValues: lines.suffix(20).map { ($0.id, ChatPosition($0.text)) }) }
       }
-      var data = try await call(q)
+      func readPage(_ request: ChatCall) async throws -> ChatPage {
+        let page = try await call(request)
+        guard page.thread == nil || page.thread?.id == item.id else {
+          throw LinkError("会话已变化，请刷新列表。")
+        }
+        return page
+      }
+      var data = try await readPage(q)
       // A historical page has a fixed cursor. Complete its newest line before moving back.
-      if older, var line = data.lines.last, data.revision == nil {
-        while data.revision == nil {
+      if older, var line = data.lines.last {
+        while data.partialLine == true || (!windowsHost && data.revision == nil) {
+          guard current == epoch, serial == updateSerial, !Task.isCancelled,
+            line.text.utf8.count <= 4 * 1024 * 1024 else { throw LinkError("请重新加载历史消息。") }
           q.offsets = [line.id: ChatPosition(line.text)]
-          let chunk = try await call(q)
+          let chunk = try await readPage(q)
           guard let last = chunk.lines.last, last.id == line.id,
             last.offset == line.text.utf8.count, !last.text.isEmpty
           else { throw LinkError("历史消息已变化，请重新加载。") }
@@ -449,21 +466,10 @@ private struct StationActionStyle: ButtonStyle {
           data.lines[data.lines.count - 1] = line
         }
       }
-      if older || lines.isEmpty {
-        let page = data.lines
-        let layouts = await Task.detached(priority:.userInitiated) {
-          var result = [String:[ReplyBlock]]()
-          for line in page where line.role != "user" && line.role != "tool" {
-            let blocks = ReplyBlock.parse(line.text)
-            if !blocks.isEmpty { result[line.id] = blocks }
-          }
-          return result
-        }.value
-        // Start I/O immediately. Keep first layout out of the slide animation.
-        let deadline = entered.advanced(by:.milliseconds(265))
-        if deadline > .now { try await Task.sleep(until:deadline,clock:.continuous) }
-        guard current == epoch, !Task.isCancelled, serial == updateSerial else { return }
-        if older { prepared.merge(layouts) { _, new in new } } else { prepared = layouts }
+      guard current == epoch, !Task.isCancelled else { return }
+      var pageIDs = Set<String>()
+      guard data.lines.allSatisfy({ pageIDs.insert($0.id).inserted }) else {
+        throw LinkError("消息编号重复，请刷新会话。")
       }
       guard !sending, serial == updateSerial else { return }
       error = ""
@@ -472,7 +478,9 @@ private struct StationActionStyle: ButtonStyle {
         lines.insert(contentsOf: data.lines.filter { !seen.contains($0.id) }, at: 0)
         more = data.more
       } else {
+        eventCursor = data.eventCursor
         apply(data)
+        readingSuffix = data.partialLine == true && !needsSnapshot && !data.lines.isEmpty
       }
     } catch { if current == epoch && !Task.isCancelled { self.error = error.localizedDescription } }
   }
@@ -515,27 +523,25 @@ private struct StationActionStyle: ButtonStyle {
       let ids = Set(page.lines.map(\.id))
       let gap = page.more && !lines.contains { ids.contains($0.id) }
       if gap { more = true }
+      if page.lines.contains(where: { line in
+        guard let offset = line.offset else { return false }
+        return !lines.contains { $0.id == line.id && $0.text.utf8.count == offset }
+      }) {
+        revision = nil
+        needsSnapshot = true
+        return
+      }
+      needsSnapshot = false
       var merged = gap ? [] : lines
       for var line in page.lines {
         if let i = merged.lastIndex(where: { $0.id == line.id }) {
-          if let offset = line.offset {
-            guard merged[i].text.utf8.count == offset else {
-              revision = nil
-              return
-            }
+          if line.offset != nil {
             line.text = merged[i].text + line.text
             line.offset = nil
           }
           merged[i] = line
         } else {
           merged.append(line)
-        }
-      }
-      if !lines.isEmpty && !prepared.isEmpty {
-        for line in page.lines where prepared[line.id] != nil {
-          if gap || lines.first(where: { $0.id == line.id })?.text != merged.first(where: { $0.id == line.id })?.text {
-            prepared[line.id] = nil
-          }
         }
       }
       lines = merged
@@ -566,6 +572,37 @@ private struct StationActionStyle: ButtonStyle {
     uncertain = false
     save()
   }
+  func forwardText(_ text:String, source:String, target:ChatThread?, workspace:String?, provider:String?) async throws {
+    guard room?.id == source, !sending, pending == nil, !text.isEmpty, text.utf8.count <= 12000 else {
+      throw LinkError("请检查当前会话和选中文字。")
+    }
+    var destination = target
+    if destination == nil, let provider {
+      destination = try await call(ChatCall(op:.create,workspace:workspace,provider:provider)).thread
+    }
+    guard let id = destination?.id, id != source else { throw LinkError("无法确认目标会话。") }
+    let page = try await call(ChatCall(op:.read,thread:id))
+    guard room?.id == source, let fresh = page.thread, fresh.id == id,
+          fresh.turn == nil, fresh.forwardAvailable, page.question == nil else {
+      throw LinkError("目标会话忙碌或不可用，未发送。")
+    }
+    var q = ChatCall(op:.send,thread:id,text:text)
+    if fresh.liveID != nil || (windowsHost && fresh.desktopTextOnly == true) { q.revision = page.revision }
+    let original = epoch
+    var receipt:String?
+    do { receipt = try await call(q).receipt }
+    catch let failure as RemoteRejection { throw failure }
+    catch { receipt = nil }
+    for _ in 0..<3 where receipt != "accepted" && receipt != "rejected" {
+      try await Task.sleep(for:.milliseconds(550))
+      guard original == epoch, room?.id == source else { throw CancellationError() }
+      receipt = try? await call(ChatCall(op:.receipt,thread:id,id:q.id)).receipt
+    }
+    guard receipt == "accepted" else {
+      throw LinkError(receipt == "rejected" ? "电脑已拒绝发送。" : "送达状态待确认，未自动重发。")
+    }
+  }
+
   func commit(_ op: ChatCall.Operation, promptID:String? = nil) async {
     if op == .answer && (promptID == nil || question?.id != promptID) { return }
     guard let item = room, !restoring, !sending, pending == nil else { return }
@@ -597,8 +634,8 @@ private struct StationActionStyle: ButtonStyle {
         if q.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { q.text = "请查看附件。" }
         progress = "正在发送…"
       }
-      if item.turn == nil { q.modelID = selected?.id; q.effort = effort }
-      if item.liveID != nil { q.revision = revision }
+      if item.turn == nil && item.desktopTextOnly != true { q.modelID = selected?.id; q.effort = effort }
+      if item.liveID != nil || (windowsHost && item.desktopTextOnly == true) { q.revision = revision }
       flight = Flight(id:q.id,text:q.text,origin:draft.isEmpty || textOrigin.isEmpty ? composerFrame : textOrigin,previous:lines.last(where:{$0.role == "user"})?.id)
       pending = q.id
       save()
@@ -626,10 +663,12 @@ private struct StationActionStyle: ButtonStyle {
       }
     }
   }
-  func questions(before: String?) async throws -> ChatPage {
+  func questions(before: String?, query: String) async throws -> ChatPage {
     guard let room else { throw CancellationError() }
-    let result = try await call(ChatCall(op: .read, thread: room.id, before: before, timeline: true))
-    guard result.cursor == "questions" else { throw LinkError("请更新 Mac 端以查看完整时间线。") }
+    let stamp = epoch
+    let result = try await call(ChatCall(op: .read, thread: room.id, before: before, timeline: true, searchText: query.isEmpty ? nil : query))
+    guard stamp == epoch, self.room?.id == room.id, result.thread == nil || result.thread?.id == room.id else { throw CancellationError() }
+    guard result.cursor == (query.isEmpty ? "questions" : "matches") else { throw LinkError("请更新电脑端以使用会话搜索。") }
     return result
   }
   func watch(change: Bool, options: Set<String> = []) async {
@@ -757,47 +796,59 @@ struct ModeTipLayer: ViewModifier {
 private struct CanvasLayout {
   let size: CGSize
   let tablet: Bool
-  var supportsSidebar: Bool { tablet && size.width >= 740 }
+  var duoOpen = false
+  var supportsSidebar: Bool {
+    if tablet { return size.width >= 740 }
+    return duoOpen && size.width >= 668 && size.height >= 440
+  }
   var sidebar: CGFloat { supportsSidebar ? min(358,max(268,size.width * 0.32)) : 0 }
   var compactHeight: Bool { size.height < 440 }
   var decisionLimit: CGFloat { min(290,max(68,size.height * 0.42 - 54)) }
 }
 
+private struct CanvasDrag: Equatable {
+  let session:UUID
+  let distance:CGFloat
+  static func offset(_ drag:Self?, for session:UUID?, width:CGFloat) -> CGFloat {
+    guard let drag, drag.session == session else { return 0 }
+    return min(max(0,drag.distance),width)
+  }
+}
 private struct CanvasPages<Master:View,Detail:View>: View {
-  let active:Bool
+  let session:UUID?
   let canLeave:Bool
-  let closing:Bool
   let reduce:Bool
   let leave:()->Void
   let master:Master
   let detail:Detail
-  @GestureState(resetTransaction:Transaction(animation:.smooth(duration:0.2))) private var drag:CGFloat = 0
+  @GestureState(resetTransaction:Transaction(animation:.smooth(duration:0.2))) private var drag:CanvasDrag? = nil
   var body:some View {
     GeometryReader { geometry in
       let width = max(1,geometry.size.width)
-      let distance = min(drag,width)
-      let progress = closing || !active ? 1 : min(1,distance/(width * 0.75))
+      let active = session != nil
+      let distance = CanvasDrag.offset(drag,for:session,width:width)
+      let progress = !active ? 1 : min(1,distance/(width * 0.75))
       ZStack {
         master
           .opacity(progress)
           .offset(x:reduce ? 0 : -24*(1-progress))
           .allowsHitTesting(!active).accessibilityHidden(active)
-        if active {
+        if let session {
           detail
-            .offset(x:reduce ? 0 : closing ? width * 0.82 : distance)
-            .opacity(closing ? 0 : 1 - progress * 0.72)
-            .allowsHitTesting(!closing)
-            .transition(.asymmetric(insertion:reduce ? .opacity : .offset(x:64).combined(with:.opacity),removal:.identity))
+            .id(session)
+            .offset(x:reduce ? 0 : distance)
+            .opacity(1 - progress * 0.72)
+            .transition(.asymmetric(insertion:reduce ? .opacity : .offset(x:64).combined(with:.opacity),removal:reduce ? .opacity : .offset(x:width * 0.82).combined(with:.opacity)))
             .zIndex(1)
         }
       }.animation(.smooth(duration:reduce ? 0.12 : 0.28),value:active)
         .overlay(alignment:.leading) {
-          if active && canLeave && !closing {
+          if let session, canLeave {
             Color.clear.frame(width:22).contentShape(Rectangle())
               .gesture(DragGesture(minimumDistance:7,coordinateSpace:.global)
                 .updating($drag) { value,state,transaction in
                   transaction.animation = nil
-                  if value.translation.width > abs(value.translation.height) { state = value.translation.width }
+                  if value.translation.width > abs(value.translation.height) { state = CanvasDrag(session:session,distance:value.translation.width) }
                 }.onEnded { value in
                   let dx = value.translation.width
                   if dx > max(20,abs(value.translation.height)) &&
@@ -823,15 +874,17 @@ struct AgentConversation: View {
   @State private var confirmWatch = false
   @State private var confirmWindowSend = false
   @State private var retry = 0
+  let duoOpen: Bool
   let focus: String?
   let close: () -> Void
   let fallback: (() -> Void)?
   @State private var pickWindow = false
   @State private var revealed: Bool
   init(
-    model: PhoneModel, focus: String?, entering: Bool = false, fallback: (() -> Void)? = nil,
+    model: PhoneModel, duoOpen: Bool = false, focus: String?, entering: Bool = false, fallback: (() -> Void)? = nil,
     close: @escaping () -> Void
   ) {
+    self.duoOpen = duoOpen
     _revealed = State(initialValue: !entering)
     _box = StateObject(wrappedValue: AgentInbox(model))
     self.fallback = fallback
@@ -856,7 +909,7 @@ struct AgentConversation: View {
   @State private var hideSidebar = false
   @State private var sidebarSearch = ""
   private var canSwitch: Bool {
-    !closing && !box.sending && !box.picking && !box.capturingVoice && !box.arming &&
+    !box.sending && !box.picking && !box.capturingVoice && !box.arming &&
       box.pending == nil && box.files.isEmpty && box.reply.isEmpty &&
       !box.answers.values.contains(where: { !$0.isEmpty })
   }
@@ -868,8 +921,9 @@ struct AgentConversation: View {
             Image(systemName:"sidebar.left").frame(width:44,height:44)
           }.accessibilityLabel(hideSidebar ? "展开会话栏" : "收起会话栏")
         }
+        let session = box.epoch
         Button {
-          closeRoom()
+          closeRoom(session)
         } label: {
           HStack(spacing: 8) {
             Image(systemName: "chevron.left").font(.body.bold())
@@ -877,8 +931,8 @@ struct AgentConversation: View {
           }.padding(.leading, 6).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
         }.accessibilityLabel("返回对话列表，" + room.title).disabled(box.sending)
-        if room.access == nil && room.liveID == nil && room.agentName != gravityDesktopProvider {
-          ChatModelButton(box:box)
+        if room.access == nil && room.liveID == nil && room.agentName != gravityDesktopProvider && !(box.windowsHost && room.desktopTextOnly == true) {
+          if room.desktopTextOnly != true { ChatModelButton(box:box) }
           Button {
             options = box.watchOptions
             confirmWatch = true
@@ -888,20 +942,10 @@ struct AgentConversation: View {
               .foregroundStyle(box.watching ? Color.red : Color.primary)
           }.disabled(box.arming).accessibilityLabel("任务提醒")
         }
-        if room.liveID == nil { timeline }
+        if room.liveID == nil && (room.canSearch == true || (room.access == nil && !(box.windowsHost && room.desktopTextOnly == true))) { timeline }
         if !room.owned, let fallback {
           Button {
-            guard let id = room.liveID else { fallback(); return }
-            Task {
-              do {
-                let options = try await box.model.windows()
-                guard box.room?.id == room.id else {return}
-                guard let target = options.first(where:{$0.id == id && $0.app == room.agentName && String($0.title.prefix(80)) == room.title})
-                else { fallback(); return }
-                try await box.model.choose(target)
-                if box.room?.id == room.id { close() }
-              } catch { if box.room?.id == room.id { box.error = error.localizedDescription } }
-            }
+            openCore(room, fallback: fallback)
           } label: { Text("Core").font(.subheadline.bold()).frame(minWidth:40,minHeight:44) }
             .accessibilityLabel("在 Core 选择电脑窗口处理桌面审批")
         }
@@ -928,23 +972,16 @@ struct AgentConversation: View {
       }
     }.font(.system(size: 19, weight: .medium)).padding(.horizontal, 10).padding(.vertical, 4)
   }
-  @State private var closing = false
-  private func closeRoom() {
-    guard !closing, !box.sending, let id = box.room?.id else { return }
-    withAnimation(.smooth(duration:reduce ? 0.12 : 0.25),completionCriteria:.logicallyComplete) {
-      closing = true
-    } completion: {
-      var t = Transaction()
-      t.disablesAnimations = true
-      withTransaction(t) {
-        if box.room?.id == id { jump = nil; box.leave() }
-        closing = false
-      }
-    }
+  // Navigation commits synchronously. Interrupted animations must never own room state.
+  private func closeRoom(_ session: UUID) {
+    guard session == box.epoch, box.room != nil, !box.sending else { return }
+    jump = nil
+    confirmWindowSend = false
+    box.leave()
   }
   private func sidebar(_ width:CGFloat) -> some View {
     let term = sidebarSearch.trimmingCharacters(in:.whitespacesAndNewlines)
-    let rows = box.threads.filter { term.isEmpty || ($0.title + $0.preview + $0.label).localizedCaseInsensitiveContains(term) }
+    let rows = box.threads.filter { term.isEmpty || ($0.title + $0.preview + $0.label + $0.canvasGroup).localizedCaseInsensitiveContains(term) }
     return VStack(alignment:.leading,spacing:12) {
       HStack {
         Text("会话").font(.title2.bold())
@@ -989,7 +1026,7 @@ struct AgentConversation: View {
           }
         }
       }.scrollDismissesKeyboard(.immediately)
-      if !canSwitch && !closing {
+      if !canSwitch {
         Text("请先处理当前输入或附件，再切换会话。").font(.caption).foregroundStyle(.secondary)
       }
     }.padding(14).background(.black.opacity(0.38),in:RoundedRectangle(cornerRadius:26))
@@ -1013,8 +1050,30 @@ struct AgentConversation: View {
     }
   }
   private func stage(_ layout: CanvasLayout) -> some View {
-    CanvasPages(active:box.room != nil,canLeave:!box.sending,closing:closing,reduce:reduce,leave:closeRoom,
+    let session = box.epoch
+    return CanvasPages(session:box.room == nil ? nil : session,canLeave:!box.sending,reduce:reduce,leave:{ closeRoom(session) },
       master:CanvasListLayer(hidden:box.room != nil) { list }.equatable(),detail:detail(layout))
+  }
+  private func openCore(_ room:ChatThread, fallback:@escaping () -> Void) {
+    guard let id = room.liveID else { fallback(); return }
+    Task {
+      do {
+        let options = try await box.model.windows()
+        guard box.room?.id == room.id else {return}
+        guard let target = options.first(where:{$0.id == id && $0.app == room.agentName && String($0.title.prefix(80)) == room.title})
+        else { fallback(); return }
+        try await box.model.choose(target)
+        if box.room?.id == room.id { close() }
+      } catch { if box.room?.id == room.id { box.error = error.localizedDescription } }
+    }
+  }
+  private func accessHint(_ item:ChatThread,_ access:String) -> String {
+    if item.liveID != nil { return "此窗口仅共享可见文字" }
+    if box.windowsHost && item.desktopTextOnly == true { return access }
+    if item.agentName != "Claude Code" { return item.agentName + " · " + access }
+    if access.contains("目录") { return "请在电脑恢复原项目目录后刷新" }
+    if access.contains("命令行") { return "请在电脑打开原 Claude 对话，或安装并登录 Claude Code 命令行后刷新" }
+    return "请检查电脑端版本、Claude Code 命令行和原项目目录"
   }
   @ViewBuilder private func detail(_ layout: CanvasLayout) -> some View {
     if let item = box.room {
@@ -1023,13 +1082,16 @@ struct AgentConversation: View {
             if let prompt = box.question {
               AgentDecision(box:box,prompt:prompt,layout:layout).id(prompt.id).padding(.horizontal,layout.compactHeight ? 8 : 16)
             } else if let access = item.access {
-              Label(item.agentName + " · " + access + "，请在电脑端继续", systemImage: "eye").font(
-                .footnote
-              )
-              .padding().modifier(ChatGlass(radius: 22))
+              HStack {
+                Label(accessHint(item,access), systemImage:"eye").font(.footnote)
+                if let fallback, !item.owned, item.liveID != nil || item.agentName == "Claude Code" {
+                  Button(item.liveID == nil ? "打开 Core" : "在 Core 操作") { openCore(item, fallback:fallback) }
+                    .font(.footnote.bold()).fixedSize()
+                }
+              }.padding().modifier(ChatGlass(radius:22))
             } else {
               AgentComposer(box: box) {
-                if box.room?.liveID == nil {
+                if item.liveID == nil && item.desktopTextOnly != true {
                   Task { await box.commit(.send) }
                 } else {
                   confirmWindowSend = true
@@ -1041,7 +1103,7 @@ struct AgentConversation: View {
   }
   var body: some View {
     GeometryReader { geometry in
-      let layout = CanvasLayout(size:geometry.size,tablet:UIDevice.current.userInterfaceIdiom == .pad)
+      let layout = CanvasLayout(size:geometry.size,tablet:UIDevice.current.userInterfaceIdiom == .pad,duoOpen:duoOpen)
       let side = box.room != nil && !hideSidebar ? layout.sidebar : 0
       HStack(spacing:0) {
         if side > 0 {
@@ -1066,7 +1128,7 @@ struct AgentConversation: View {
           }
         }
       ) { setup }
-      .onChange(of: box.threads.map(\.agentName)) { _, names in
+      .onChange(of: box.threads.map(\.canvasGroup)) { _, names in
         if !names.contains(filter) { filter = "" }
       }
       .task {
@@ -1077,7 +1139,7 @@ struct AgentConversation: View {
           } catch {}
         }
       }
-      .task(id: "\(scene == .active)-\(box.room?.id ?? "")-\(retry)") {
+      .task(id: "\(scene == .active)-\(box.epoch)-\(retry)") {
         guard scene == .active else { return }
         while box.loading {
           do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
@@ -1090,26 +1152,29 @@ struct AgentConversation: View {
           if !box.threads.isEmpty { followedLink = true }
           while !Task.isCancelled && box.room == nil {
             do { try await Task.sleep(for: .seconds(60)) } catch { return }
-            if !searching && !showSetup && !showNew && !box.project.isEmpty { await box.list() }
+            if !searching && !showSetup && !showNew && (box.windowsHost || !box.project.isEmpty) { await box.list() }
           }
         } else {
           await box.restoreDraft()
           while !Task.isCancelled {
             await box.read()
+            let streaming = box.eventCursor != nil && box.room?.phase == "running" && box.pending == nil && !box.sending && !box.loading
             let ms =
+              box.readingSuffix && box.error.isEmpty && !box.sending && !box.loading ? 20 :
+              streaming && box.error.isEmpty ? 100 :
               box.error.isEmpty
               ? (box.room?.phase == "running" || box.pending != nil || box.waitingForDesktop ? 450 : (box.room?.agentName == "Codex" ? 1500 : 3500)) : 6000
             do { try await Task.sleep(for: .milliseconds(ms)) } catch { return }
           }
         }
       }
-      .task(id: box.room?.id) {
+      .task(id: box.epoch) {
         guard box.room != nil else { return }
         do { try await Task.sleep(for:.milliseconds(275)) } catch { return }
-        if box.room?.liveID == nil && box.room?.agentName != gravityDesktopProvider { await box.loadOptions() }
+        if box.room?.desktopTextOnly != true && (!box.windowsHost || box.room?.owned == true) && box.room?.liveID == nil && box.room?.agentName != gravityDesktopProvider { await box.loadOptions() }
       }
-      .task(id: box.room?.id) {
-        if box.room != nil && box.room?.liveID == nil && box.room?.agentName != gravityDesktopProvider && box.room?.access == nil { await box.watch(change: false) }
+      .task(id: box.epoch) {
+        if box.room != nil && box.room?.liveID == nil && box.room?.agentName != gravityDesktopProvider && box.room?.access == nil && !(box.windowsHost && box.room?.desktopTextOnly == true) { await box.watch(change: false) }
       }
       .onDisappear { box.save() }
       .onChange(of: scene) { _, state in if state != .active { box.save() } }
@@ -1142,7 +1207,7 @@ struct AgentConversation: View {
           }
         }.tint(chatAmber).modifier(CanvasHalfSheet())
       }
-      .confirmationDialog("发送到当前电脑窗口？", isPresented: $confirmWindowSend, titleVisibility: .visible)
+      .confirmationDialog(box.windowsHost && box.room?.desktopTextOnly == true ? "继续此电脑会话？" : "发送到当前电脑窗口？", isPresented: $confirmWindowSend, titleVisibility: .visible)
     {
       Button("发送") { Task { await box.commit(.send) } }
       Button("取消", role: .cancel) {}
@@ -1173,7 +1238,7 @@ struct AgentConversation: View {
     let rest = visible.filter { item in
       searching
         ? query.isEmpty
-          || (item.title + item.preview + item.label).localizedCaseInsensitiveContains(query)
+          || (item.title + item.preview + item.label + item.canvasGroup).localizedCaseInsensitiveContains(query)
         : !featured.contains(where: { $0.id == item.id })
     }
     return ZStack {
@@ -1223,7 +1288,7 @@ struct AgentConversation: View {
               box.open(item)
             } label: {
               HStack(alignment: .top, spacing: 12) {
-                AgentEmblem(name: item.agentName, size: 25).padding(.top, 1)
+                AgentEmblem(name: item.canvasGroup, size: 25).padding(.top, 1)
                 VStack(alignment: .leading, spacing: 5) {
                   HStack {
                     Text(item.title).font(.headline).lineLimit(1)
@@ -1262,16 +1327,16 @@ struct AgentConversation: View {
               width: 46, height: 42)
             Text(box.project.isEmpty ? "连接你的工作区" : "开始第一段对话").font(.title2.bold())
             if box.project.isEmpty {
-              Label("在 Mac 上打开 Sharkode Host 设置", systemImage: "1.circle")
-              Label("进入「连接与隐私」里的 AI 对话", systemImage: "2.circle")
-              Label("开启自动发现或选择手动接入", systemImage: "3.circle")
+              Label("打开电脑端 Sharkode 设置", systemImage: "1.circle")
+              Label(box.windowsHost ? "进入「连接与隐私」，允许 Canvas" : "进入「连接与隐私」里的 AI 对话", systemImage: "2.circle")
+              Label(box.windowsHost ? "查看其他应用请开启「共享其他 AI 窗口与摘要」" : "开启自动发现或选择手动接入", systemImage: "3.circle")
             } else {
               Text("按住说话或用键盘写下任务。发送前，你可以先修改文字。").foregroundStyle(.secondary)
             }
           }.font(.subheadline).frame(maxWidth: .infinity, alignment: .leading).padding(22)
             .modifier(ChatGlass(radius: 28)).padding(.horizontal, 20)
         } else if box.loading && box.threads.isEmpty {
-          ProgressView("正在读取 Mac 上的对话…").frame(maxWidth: .infinity).padding(30)
+          ProgressView("正在读取电脑 上的对话…").frame(maxWidth: .infinity).padding(30)
         }
       }
     }.modifier(ModeReveal(shown: revealed, delay: 0.2)).scrollDismissesKeyboard(.immediately)
@@ -1339,12 +1404,12 @@ struct AgentConversation: View {
     var order = [String]()
     var table = [String: SectionRows]()
     for row in rows {
-      let key = row.liveID == nil ? (row.workspace ?? row.agentName) : "live/"
+      let key = row.liveID == nil ? (row.workspace ?? row.canvasGroup) : "live/"
       if table[key] == nil {
         order.append(key)
         table[key] = SectionRows(
           key: key,
-          name: row.liveID != nil ? "当前窗口" : box.workspaces.first { $0.id == key }?.name ?? row.project ?? row.agentName,
+          name: row.liveID != nil ? "当前窗口" : box.workspaces.first { $0.id == key }?.name ?? row.project ?? row.canvasGroup,
           items: [])
       }
       table[key]?.items.append(row)
@@ -1362,7 +1427,7 @@ struct AgentConversation: View {
           Section("其他工具") { ForEach(box.detected, id: \.self) { Text($0) } }
         }
         Section("手动接入") {
-          Text("在 Mac 的 Sharkode Host 设置中打开「连接与隐私 → AI 对话」。开启自动发现，或在「手动接入」添加项目、ACP 程序或 JSONL 记录。")
+          Text(box.windowsHost ? "在 Windows 端「连接与隐私」允许 Canvas。查看 Antigravity 等应用时，开启「共享其他 AI 窗口与摘要」，打开目标窗口后刷新列表。续聊本机 Claude Code 会话请单独开启「允许 Claude Code 续聊」。" : "在 Mac 的 Sharkode Host 设置中打开「连接与隐私 → AI 对话」。开启自动发现，或在「手动接入」添加项目、ACP 程序或 JSONL 记录。")
           Text("项目文件夹可用于新建对话。只能读取摘要的工具无法直接续聊。")
           if fallback != nil {
             Button {
@@ -1434,7 +1499,7 @@ struct AgentConversation: View {
       ][item.phase]
     return VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 8) {
-        AgentEmblem(name: item.agentName, size: 23)
+        AgentEmblem(name: item.canvasGroup, size: 23)
         Text(item.project ?? item.agentName).font(.subheadline.weight(.medium)).lineLimit(1)
           .foregroundStyle(.white.opacity(0.80))
         Spacer()
@@ -1516,33 +1581,59 @@ private struct AgentQuestions: View {
   @State private var message = ""
   @State private var busy = true
   @State private var retry = 0
+  @State private var query = ""
+  @State private var more = false
+  @State private var loadedQuery: String?
+  @State private var searchBefore: String?
   @Environment(\.dismiss) private var dismiss
+  private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
   var body: some View {
     NavigationStack {
       List {
-        ForEach(rows) { row in
-          Button { select(row.id) } label: {
-            Text(row.text).lineLimit(3).foregroundStyle(.primary)
+        if box.room?.canSearch == true {
+          HStack {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("搜索提问和回答", text: $query).autocorrectionDisabled()
+            if !query.isEmpty {
+              Button { query = "" } label: { Image(systemName:"xmark.circle.fill") }
+                .buttonStyle(.plain).accessibilityLabel("清除搜索")
+            }
+          }
+        }
+        if loadedQuery == term {
+          ForEach(rows) { row in
+            Button { select(row.id) } label: {
+              VStack(alignment:.leading, spacing:4) {
+                if !term.isEmpty { Text(row.role == "user" ? "我" : "助手").font(.caption).foregroundStyle(.secondary) }
+                Text(row.text).lineLimit(4).foregroundStyle(.primary)
+              }
+            }
           }
         }
         if busy { ProgressView() }
         else if !message.isEmpty {
           Text(message)
           Button("重试") { retry += 1 }
-        } else if rows.isEmpty { Text("此工具暂无可读取的提问") }
-      }.navigationTitle("提问时间线").navigationBarTitleDisplayMode(.inline)
+        } else if more {
+          Button(term.isEmpty ? "加载更早记录" : "继续搜索更早记录") { retry += 1 }
+        } else if rows.isEmpty { Text(term.isEmpty ? "此工具暂无可读取的提问" : "未找到相关消息") }
+      }.navigationTitle(term.isEmpty ? "提问时间线" : "搜索会话").navigationBarTitleDisplayMode(.inline)
         .toolbar { Button("完成") { dismiss() } }
-    }.task(id: retry) {
+    }.task(id: "\(retry)/\(term)") {
+      let search = term
+      if loadedQuery != search { rows = []; more = false; searchBefore = nil; loadedQuery = search }
       busy = true
       message = ""
-      defer { busy = false }
+      defer { if !Task.isCancelled { busy = false } }
       do {
-        repeat {
-          let cursor = rows.last?.id
-          let page = try await box.questions(before: cursor)
-          rows += page.lines
-          if !page.more || cursor == rows.last?.id { break }
-        } while !Task.isCancelled
+        if !search.isEmpty && rows.isEmpty { try await Task.sleep(for: .milliseconds(300)) }
+        let page = try await box.questions(before: searchBefore ?? rows.last?.id, query: search)
+        guard !Task.isCancelled, search == term else { return }
+        var ids = Set(rows.map(\.id))
+        let newRows = page.lines.filter { ids.insert($0.id).inserted }
+        rows += newRows
+        more = page.more && (!newRows.isEmpty || page.searchBefore != nil && page.searchBefore != searchBefore)
+        searchBefore = page.searchBefore
       } catch { if !Task.isCancelled { message = error.localizedDescription } }
     }
   }
@@ -1558,8 +1649,9 @@ private struct ReplyBlock: Identifiable {
   var quote = false
   var indent = 0
   var cells = [[AttributedString]]()
-  var rowID:Int?
-  var cellID:Int?
+  var tableText:String {
+    cells.map { row in row.map { String($0.characters) }.joined(separator:"\t") }.joined(separator:"\n")
+  }
 
   // Host previews can end in the middle of a Markdown span or URL.
   // Keep the actual conversation untouched, including code and link targets.
@@ -1581,16 +1673,25 @@ private struct ReplyBlock: Identifiable {
     return String(plain.prefix(100))
   }
 
+  // AX/UIA extracts also contain plain control labels. Preserve them unless markup survived.
+  static func hasMarkup(_ text:String) -> Bool {
+    text.utf8.count <= 32768 && text.range(of:#"(?m)^ {0,3}(?:#{1,6} |[-+*>] |[0-9]+\. |`{3}|~{3}|\|? *:?-{3,}:? *\|)|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?://|`[^`\n]+`"#,options:.regularExpression) != nil
+  }
   static func parse(_ source:String) -> [ReplyBlock] {
+    let plain = { [ReplyBlock(id:0,body:AttributedString(source))] }
+    guard source.utf8.count <= 32768 else { return plain() }
     guard let parsed = try? AttributedString(markdown:source, options:.init(interpretedSyntax:.full,failurePolicy:.returnPartiallyParsedIfPossible)) else {
       return [ReplyBlock(id:0,body:AttributedString(source))]
     }
     var output = [ReplyBlock]()
     var previousListItem:Int?
+    var runs = 0
     for run in parsed.runs {
+      runs += 1
+      guard runs <= 512, output.count < 100 else { return plain() }
       let parts = run.presentationIntent?.components ?? []
       var id = parts.first?.identity ?? 0
-      var table = false
+      var columns = 0
       var row:Int?
       var cell:Int?
       var ordered = false
@@ -1603,9 +1704,10 @@ private struct ReplyBlock: Identifiable {
         case .blockQuote: candidate.quote = true
         case .orderedList: if depth == 0 { ordered = true }; depth += 1
         case .unorderedList: depth += 1
-        case .table: table = true; id = part.identity
-        case .tableRow, .tableHeaderRow: row = part.identity
-        case .tableCell: cell = part.identity
+        case .table(let spec): columns = spec.count; id = part.identity
+        case .tableRow(let n): row = n
+        case .tableHeaderRow: row = 0
+        case .tableCell(let n): cell = n
         default: break
         }
       }
@@ -1618,23 +1720,19 @@ private struct ReplyBlock: Identifiable {
             break
           }
         }
-        output.append(table ? ReplyBlock(id:id) : candidate)
+        output.append(columns > 0 ? ReplyBlock(id:id) : candidate)
       }
       let index = output.count-1
       var text = AttributedString(parsed[run.range])
       text.presentationIntent = nil
       if let url = text.link, !["https","http","mailto"].contains(url.scheme?.lowercased() ?? "") { text.link = nil }
-      if table {
-        if output[index].rowID != row || output[index].cells.isEmpty {
-          output[index].cells.append([])
-          output[index].rowID = row
+      if columns > 0 {
+        // Foundation omits empty cells and splits inline styles into multiple runs.
+        guard let r = row, let c = cell, (0..<columns).contains(c), r >= 0,
+              columns <= 64, r < 1024 / columns else { return plain() }
+        while output[index].cells.count <= r {
+          output[index].cells.append(Array(repeating:AttributedString(),count:columns))
         }
-        let r = output[index].cells.count-1
-        if output[index].cellID != cell || output[index].cells[r].isEmpty {
-          output[index].cells[r].append(AttributedString())
-          output[index].cellID = cell
-        }
-        let c = output[index].cells[r].count-1
         output[index].cells[r][c].append(text)
       } else { output[index].body.append(text) }
     }
@@ -1644,15 +1742,8 @@ private struct ReplyBlock: Identifiable {
 
 private struct AgentRichReply: View, Equatable {
   let source:String
-  // Keep the initial layout alive when a later page invalidates its cache
-  // without changing the text (for example a repeated full snapshot).
-  @State private var blocks: [ReplyBlock]
+  @State private var blocks: [ReplyBlock] = []
   @State private var rendered: String?
-  init(source:String, initial:[ReplyBlock]?) {
-    self.source = source
-    _blocks = State(initialValue: initial ?? [])
-    _rendered = State(initialValue: initial == nil ? nil : source)
-  }
   static func == (lhs:Self,rhs:Self) -> Bool { lhs.source == rhs.source }
   @ViewBuilder private func block(_ part:ReplyBlock) -> some View {
     if part.code {
@@ -1667,19 +1758,7 @@ private struct AgentRichReply: View, Equatable {
         }
       }.padding(12).background(.black.opacity(0.36),in:RoundedRectangle(cornerRadius:13))
     } else if !part.cells.isEmpty {
-      ScrollView(.horizontal) {
-        Grid(alignment:.leading,horizontalSpacing:16,verticalSpacing:10) {
-          ForEach(part.cells.indices,id:\.self) { i in
-            GridRow {
-              ForEach(part.cells[i].indices,id:\.self) { j in
-                Text(part.cells[i][j]).font(i == 0 ? .subheadline.bold() : .subheadline)
-                  .frame(maxWidth:224,alignment:.leading).fixedSize(horizontal:false,vertical:true)
-              }
-            }
-            if i == 0 { Divider().gridCellUnsizedAxes(.horizontal) }
-          }
-        }.padding(12)
-      }.background(.white.opacity(0.06),in:RoundedRectangle(cornerRadius:12))
+      ReplyTable(part:part)
     } else {
       HStack(alignment:.firstTextBaseline,spacing:8) {
         if part.quote { Capsule().fill(chatAmber).frame(width:3).accessibilityHidden(true) }
@@ -1692,15 +1771,76 @@ private struct AgentRichReply: View, Equatable {
   }
   var body:some View {
     VStack(alignment:.leading,spacing:11) {
-      ForEach(blocks) { part in block(part) }
+      if rendered != source || blocks.isEmpty {
+        Text(verbatim:source)
+      } else {
+        ForEach(blocks.indices,id:\.self) { index in block(blocks[index]) }
+      }
     }.frame(maxWidth:.infinity,alignment:.leading)
       .task(id:source) {
-        guard rendered != source else { return }
+        guard rendered != source, source.utf8.count <= 32768 else { return }
+        do { try await Task.sleep(for:.milliseconds(140)) } catch { return }
         let result = await Task.detached(priority:.userInitiated) { ReplyBlock.parse(source) }.value
         guard !Task.isCancelled else { return }
         blocks = result.isEmpty ? [ReplyBlock(id:0,body:AttributedString(source))] : result
         rendered = source
       }
+  }
+}
+
+private struct ReplyTable: View {
+  @State private var viewport:CGFloat = 0
+  let part:ReplyBlock
+  @ScaledMetric(relativeTo:.subheadline) private var unit:CGFloat = 15
+  private var widths:[CGFloat] {
+    (part.cells.first ?? []).indices.map { column in
+      var length = 5
+      for row in part.cells {
+        var width = 0
+        for ch in row[column].characters.prefix(36) {
+          width += ch.isASCII ? 1 : 2
+        }
+        length = max(length,width)
+      }
+      return min(17,max(5,CGFloat(length)*0.56)) * unit
+    }
+  }
+  var body:some View {
+    let sizes = widths
+    VStack(alignment:.leading,spacing:0) {
+      HStack {
+        Label("\(sizes.count) 列",systemImage:"tablecells").foregroundStyle(.secondary)
+        Spacer()
+        Button("复制表格",systemImage:"doc.on.doc") { UIPasteboard.general.string = part.tableText }
+      }.font(.caption).padding(10)
+      Divider()
+      ScrollView(.horizontal) {
+        VStack(alignment:.leading,spacing:0) {
+          ForEach(part.cells.indices,id:\.self) { i in
+            HStack(alignment:.top,spacing:0) {
+              ForEach(sizes.indices,id:\.self) { j in
+                Text(part.cells[i][j])
+                  .font(i == 0 ? .subheadline.bold() : .subheadline)
+                  .lineSpacing(3).lineLimit(nil)
+                  .fixedSize(horizontal:false,vertical:true)
+                  .frame(width:sizes[j],alignment:.topLeading)
+                  .clipped()
+                  .padding(.horizontal,12).padding(.vertical,10)
+              }
+            }.fixedSize(horizontal:false,vertical:true)
+              .background(.white.opacity(i == 0 ? 0.11 : i.isMultiple(of:2) ? 0.035 : 0))
+              .overlay(alignment:.bottom) { Divider() }
+          }
+        }.padding(.bottom,4)
+      }
+      .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewport = $0 }
+      if viewport > 0 && sizes.reduce(0, +) + CGFloat(sizes.count) * 24 > viewport + 1 {
+        Label("左右滑动查看其余列",systemImage:"arrow.left.and.right")
+          .font(.caption2).foregroundStyle(.secondary)
+          .padding(.horizontal,12).padding(.bottom,8)
+      }
+    }.background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:12))
+      .clipShape(RoundedRectangle(cornerRadius:12))
   }
 }
 
@@ -1762,7 +1902,7 @@ private struct ReadingPhase:ViewModifier {
   @Binding var atTop:Bool
   func body(content:Content) -> some View {
     if #available(iOS 18,*) {
-      content.defaultScrollAnchor(.bottom,for:.initialOffset).onScrollGeometryChange(for:CGFloat.self) { $0.containerSize.height } action: { _,height in
+      content.defaultScrollAnchor(.bottom,for:.initialOffset).defaultScrollAnchor(follow && !pulling && !scrolling ? .bottom : nil,for:.sizeChanges).onScrollGeometryChange(for:CGFloat.self) { $0.containerSize.height } action: { _,height in
         viewport = height
       }.onScrollPhaseChange { _,phase,context in
         scrolling = phase != .idle
@@ -1795,6 +1935,7 @@ private struct AgentMessages: View {
   @State private var firstFrame = CGRect.zero
   @State private var landed:UUID?
   @State private var atTop = false
+  @State private var forwarding: ChatLine?
   private var displayed:[ChatLine] {
     if let line = box.optimistic { return box.lines + [line] }
     return box.lines
@@ -1823,8 +1964,13 @@ private struct AgentMessages: View {
             .id("history-start").accessibilityHidden(!box.more)
             .onAppear { atTop = true }
             .onDisappear { atTop = false }
-          if box.lines.isEmpty && !waiting {
-            Text(box.room?.label ?? box.project).font(.caption).foregroundStyle(.secondary).frame(maxWidth:.infinity)
+          if box.lines.isEmpty && !waiting && box.notice.isEmpty {
+            VStack(spacing:12) {
+              Text(box.loading ? "正在读取电脑上的对话…" : box.error.isEmpty ? "暂无消息" : "读取对话失败")
+              if !box.loading {
+                Button("重新加载") { Task { await box.read() } }
+              }
+            }.font(.callout).foregroundStyle(.secondary).frame(maxWidth:.infinity)
           }
           let firstID = box.lines.first?.id
           let targetID = destination
@@ -1840,7 +1986,13 @@ private struct AgentMessages: View {
                   .opacity(line.id == targetID ? 0 : 1)
                   .padding(.leading, 32).frame(maxWidth: .infinity, alignment: .trailing)
               } else if line.role == "window" {
-                Text(verbatim:line.text).padding(14).modifier(ChatGlass(radius:20))
+                Group {
+                  if ReplyBlock.hasMarkup(line.text) {
+                    AgentRichReply(source:line.text).equatable()
+                  } else {
+                    Text(verbatim:line.text)
+                  }
+                }.padding(14).modifier(ChatGlass(radius:20))
               } else if line.role == "tool" {
                 DisclosureGroup {
                   Text(verbatim: line.text).font(.system(.footnote, design: .monospaced)).padding(
@@ -1858,8 +2010,12 @@ private struct AgentMessages: View {
                     AgentEmblem(name: box.room?.agentName ?? "", size: 22)
                     Text(box.room?.agentName ?? "助手").font(.subheadline.bold())
                   }
-                  AgentRichReply(source:line.text,initial:box.prepared[line.id]).equatable()
+                  AgentRichReply(source:line.text).equatable()
                 }.padding(14).modifier(ChatGlass(radius: 20))
+              }
+            }.contextMenu {
+              if line.role != "tool" && !line.text.isEmpty {
+                Button("选取文字转发",systemImage:"arrowshape.turn.up.right") { forwarding = line }
               }
             }.id(line.id)
               .onGeometryChange(for:CGRect.self) { geo in
@@ -1888,12 +2044,10 @@ private struct AgentMessages: View {
             follow = false
           }
         }.scrollTargetLayout().textSelection(.enabled).padding(.horizontal, 20).padding(.top, 18)
-          .onGeometryChange(for:CGFloat.self) { $0.size.height } action: { _ in
-            if pinEntry && !box.lines.isEmpty && jump == nil && !fetching {
-              proxy.scrollTo("end",anchor:.bottom)
-            }
-          }
       }.scrollDismissesKeyboard(.interactively)
+        .sheet(item:$forwarding) { line in
+          ForwardPanel(box:box, source:box.room?.id ?? "", message:line.text)
+        }
         .modifier(ReadingPhase(viewport:$viewport,scrolling:$scrolling,follow:$follow,pulling:$pulling,atTop:$atTop))
         .overlayPreferenceValue(MessageDestination.self) { anchor in
           if let anchor, let flight = box.flight, landed != flight.id {
@@ -1910,11 +2064,14 @@ private struct AgentMessages: View {
           do { try await Task.sleep(for:.milliseconds(650)) } catch {return}
           landed = flight.id
         }
-        .opacity(waiting ? 0 : 1)
-        .overlay { if waiting { ConversationMist().transition(.opacity) } }
+        .overlay { if waiting { ConversationMist().allowsHitTesting(false).transition(.opacity) } }
         .animation(.easeOut(duration:0.18),value:waiting)
         .onChange(of:box.loading) { _, busy in if !busy { starting = false } }
-        .task { if !box.lines.isEmpty { starting = false } }
+        .task {
+          guard box.lines.isEmpty else { starting = false; return }
+          do { try await Task.sleep(for:.seconds(4)) } catch { return }
+          starting = false
+        }
         .simultaneousGesture(DragGesture(minimumDistance: 6).onChanged { value in
           if pinEntry { pinEntry = false }
           if value.translation.height > 5 && !fetching { pulling = true }
@@ -1963,8 +2120,10 @@ private struct AgentMessages: View {
           } else if box.error.isEmpty { box.error = "未能定位提问，请刷新后重试。" }
           jump = nil
         }
-        .onChange(of:viewport) { _,_ in
-          if pinEntry && !box.lines.isEmpty && jump == nil { proxy.scrollTo("end",anchor:.bottom) }
+        .task(id:viewport) {
+          guard viewport > 0, pinEntry else { return }
+          do { try await Task.sleep(for:.milliseconds(90)) } catch { return }
+          if pinEntry && !box.lines.isEmpty && jump == nil && !fetching && !scrolling { proxy.scrollTo("end",anchor:.bottom) }
         }
         .onChange(of: box.lines.last?.text) { _, _ in
           if (!seen || follow) && !scrolling && !pulling && !fetching && jump == nil {
@@ -2367,11 +2526,32 @@ private struct CanvasDeliveryFlight: View {
   }
 }
 
+@available(iOS 18.0, *)
+private struct DraftSelectionField:View {
+  @Binding var draft:String
+  let forward:(String)->Void
+  @State private var selection:TextSelection?
+  var body:some View {
+    TextField("发消息",text:$draft,selection:$selection,axis:.vertical)
+      .toolbar {
+        ToolbarItemGroup(placement:.keyboard) {
+          if let selection, case .selection(let range) = selection.indices,
+             !range.isEmpty, range.lowerBound >= draft.startIndex, range.upperBound <= draft.endIndex {
+            let fragment = String(draft[range])
+            Spacer()
+            Button("转发选文") { forward(fragment) }
+          }
+        }
+      }
+  }
+}
+
 private struct AgentComposer: View {
   @ObservedObject var box: AgentInbox
   let send: () -> Void
   @StateObject private var voice = Voice()
   @FocusState private var editing: Bool
+  @State private var draftTransfer:ChatLine?
   @State private var keyboard = false
   @AppStorage("stationHaptics") private var haptics = true
   @Environment(\.accessibilityReduceTransparency) private var solid
@@ -2450,7 +2630,7 @@ private struct AgentComposer: View {
       }
       ChatAttachmentTray(box: box)
       HStack(alignment:.center,spacing: 1) {
-        if box.room?.liveID == nil && box.room?.agentName != gravityDesktopProvider { ChatAdd(box:box).disabled(held || box.pending != nil || voice.preparing || box.sending) }
+        if box.room?.desktopTextOnly != true && (!box.windowsHost || box.room?.owned == true) && box.room?.liveID == nil && box.room?.agentName != gravityDesktopProvider { ChatAdd(box:box).disabled(held || box.pending != nil || voice.preparing || box.sending) }
         Button {
           keyboard.toggle()
           editing = keyboard
@@ -2459,7 +2639,26 @@ private struct AgentComposer: View {
             width: 44, height: 48)
         }.accessibilityLabel(keyboard ? "切换到语音" : "键盘输入").disabled(held || box.pending != nil || voice.preparing)
         if keyboard {
-          TextField("发消息", text:$box.draft, axis:.vertical)
+          Group {
+            if #available(iOS 18.0, *) {
+              DraftSelectionField(draft:$box.draft) { text in
+                draftTransfer = ChatLine(id:"selection",role:"user",text:text)
+              }
+            } else {
+              TextField("发消息", text:$box.draft, axis:.vertical)
+                .toolbar {
+                  ToolbarItemGroup(placement:.keyboard) {
+                    if !box.draft.isEmpty {
+                      Spacer()
+                      Button("选取文字转发") { draftTransfer = ChatLine(id:"draft",role:"user",text:box.draft) }
+                    }
+                  }
+                }
+            }
+          }
+            .sheet(item:$draftTransfer) { line in
+              ForwardPanel(box:box,source:box.room?.id ?? "",message:line.text,preselected:line.id=="selection")
+            }
             .submitLabel(.send)
             .onSubmit { if canSend { send() } }
             .focused($editing).lineLimit(1...5).padding(.vertical,12)
@@ -2602,12 +2801,19 @@ extension EnvironmentValues {
 struct ModeMark: View {
   @Environment(\.movingMark) private var moving
   let chat: Bool
+  var compact = false
   let action: () -> Void
   @Environment(\.accessibilityReduceMotion) private var reduce
   @State private var sweep = false
+  @ViewBuilder private var mark: some View {
+    if compact {
+      Image("PulseMark").renderingMode(.template).resizable().scaledToFit()
+        .frame(width:29,height:29).foregroundStyle(Station.ink).frame(width:44)
+    } else { StationWordmark() }
+  }
   var body: some View {
     Button(action: action) {
-      StationWordmark().opacity(chat && !reduce ? 0.83 : 1)
+      mark.opacity(chat && !reduce ? 0.83 : 1)
         .overlay {
           if !reduce {
             LinearGradient(
@@ -2617,7 +2823,7 @@ struct ModeMark: View {
               endPoint: .trailing
             )
             .frame(width: 60, height: 56).rotationEffect(.degrees(16)).offset(x: sweep ? 106 : -106)
-            .frame(width: 141, height: 32).mask(StationWordmark()).shadow(
+            .frame(width: compact ? 44 : 141, height: 32).mask(mark).shadow(
               color: .white.opacity(chat ? 0.5 : 0), radius: 3)
           }
         }.frame(height: 44).contentShape(Rectangle())
@@ -2670,6 +2876,9 @@ struct LogoPassage: View {
         let incoming = ease(t / 0.51)
         let returning = ease((t - 1.08) / 0.52)
         let hold = incoming - returning
+        // Keep the 29pt shark centered on the compact toolbar button as the lettering unfolds.
+        let compact = (origin.width < 80 ? 1-incoming : 0) + ((destination?.width ?? origin.width) < 80 ? returning : 0)
+        let markScale = 1 + hold * (1.49 * scale - 1)
         let welcome = ease((t - 0.24) / 0.30)
         let mode = ease((t - 0.39) / 0.28)
         let fade = 1-ease((t-0.98)/0.24)
@@ -2686,8 +2895,9 @@ struct LogoPassage: View {
             .offset(x:left + 221 * scale + 9 * (1-mode),y:center.y - 22 * scale)
           StationWordmark()
             .environment(\.colorScheme,canvas ? .dark : scheme)
-            .scaleEffect(1 + hold * (1.49 * scale - 1))
-            .position(x:from.x * (1-incoming) + center.x * hold + to.x * returning,
+            .mask(alignment:.leading) { Rectangle().frame(width:141 - 112 * compact) }
+            .scaleEffect(markScale)
+            .position(x:from.x * (1-incoming) + center.x * hold + to.x * returning + 56 * compact * markScale,
                       y:from.y * (1-incoming) + center.y * hold + to.y * returning)
             .opacity(destination == nil ? 1-returning : (canvas ? 1-0.17 * returning : 1))
         }
@@ -2715,8 +2925,18 @@ private struct ChatGlass: ViewModifier {
 private extension ChatThread {
   // The unified desktop app can expose Work as a live ChatGPT window only.
   // Keep its live identity and revision checks, even in the Codex filter.
+  var canvasGroup: String {
+    switch agentName.lowercased().filter({ !$0.isWhitespace && $0 != "-" }) {
+    case "antigravity", "antigravityide", "googleantigravity", "antigravityacp", "antigravity桌面": return "Antigravity"
+    case "deepseekharness": return "DeepSeek Harness"
+    case "opencode", "opencodedesktop": return "OpenCode"
+    case "code", "vscode", "visualstudiocode": return "VS Code"
+    case "muse", "metamuse", "musefrommeta": return "Muse"
+    default: return agentName
+    }
+  }
   func matchesCanvasFilter(_ filter: String) -> Bool {
-    filter.isEmpty || agentName == filter ||
+    filter.isEmpty || canvasGroup == filter || agentName == filter ||
       (filter == "Codex" && liveID != nil && agentName.caseInsensitiveCompare("ChatGPT") == .orderedSame)
   }
 }
@@ -2787,7 +3007,7 @@ private struct AgentFan: View {
   @State private var dragStart: CGPoint?
   @State private var livePoint: CGPoint?
   @GestureState private var pressed = false
-  private var names: [String] { [""] + Set(threads.map(\.agentName)).sorted() }
+  private var names: [String] { [""] + Set(threads.map(\.canvasGroup)).sorted() }
   private func title(_ name: String) -> String { name.isEmpty ? "全部" : name }
   private func count(_ name: String) -> Int {
     threads.filter { $0.matchesCanvasFilter(name) }.count
@@ -2927,5 +3147,121 @@ private struct AgentFan: View {
         }.navigationTitle("选择工具").navigationBarTitleDisplayMode(.inline)
       }.presentationDetents([.medium, .large])
     }
+  }
+}
+
+private struct ForwardSelection: UIViewRepresentable {
+  let message:String
+  @Binding var selection:String
+  final class Observer:NSObject, UITextViewDelegate {
+    var output:Binding<String>
+    init(_ value:Binding<String>) { output = value }
+    func textViewDidChangeSelection(_ view:UITextView) {
+      output.wrappedValue = view.selectedTextRange.flatMap { view.text(in:$0) } ?? ""
+    }
+  }
+  func makeCoordinator() -> Observer { Observer($selection) }
+  func makeUIView(context:Context) -> UITextView {
+    let v = UITextView()
+    v.isEditable = false
+    v.backgroundColor = .clear
+    v.font = .preferredFont(forTextStyle:.body)
+    v.adjustsFontForContentSizeCategory = true
+    v.text = message
+    v.delegate = context.coordinator
+    return v
+  }
+  func updateUIView(_ view:UITextView,context:Context) {}
+}
+
+private struct ForwardPanel:View {
+  @ObservedObject var box:AgentInbox
+  let source:String
+  let message:String
+  @Environment(\.dismiss) var dismiss
+  @State private var selected = ""
+  @State private var snapshot = ""
+  init(box:AgentInbox,source:String,message:String,preselected:Bool=false) {
+    self.box=box
+    self.source=source
+    self.message=message
+    _snapshot=State(initialValue:preselected && message.utf8.count<=12000 && !message.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ? message : "")
+  }
+  @State private var status = ""
+  @State private var busy = false
+  @State private var confirm = false
+  @State private var label = ""
+  @State private var target:ChatThread?
+  @State private var workspace:String?
+  @State private var provider:String?
+  private func choose(_ name:String,_ item:ChatThread?,_ project:String?,_ agent:String?) {
+    label = name
+    target = item
+    workspace = project
+    provider = agent
+    confirm = true
+  }
+  var body:some View {
+    NavigationStack {
+      List {
+        if !status.isEmpty {
+          Section { Text(status); if busy { ProgressView() } }
+        } else if snapshot.isEmpty {
+          Section("长按选择要发送的文字，不会附带文件") {
+            ForwardSelection(message:message,selection:$selected).frame(height:320)
+            Button(selected.utf8.count > 12000 ? "选文过长，请缩短" : "选择目标") { snapshot = selected }
+              .disabled(selected.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || selected.utf8.count > 12000)
+          }
+        } else {
+          Section("仅发送以下文字") {
+            Text(verbatim:snapshot)
+            Button("重新选择") { selected = ""; snapshot = "" }
+          }
+          Section("新对话") {
+            ForEach(box.providers,id:\.self) { agent in
+              if agent == gravityDesktopProvider {
+                Button(agent) { choose("新建 · " + agent,nil,nil,agent) }
+              } else {
+                DisclosureGroup(agent) {
+                  ForEach(box.workspaces) { p in
+                    Button(p.name) { choose("新建 · " + agent + " · " + p.name,nil,p.id,agent) }
+                  }
+                }
+              }
+            }
+          }
+          Section("已有空闲对话") {
+            ForEach(box.threads.filter { $0.id != source && $0.forwardAvailable }) { t in
+              Button { choose(t.label + " · " + t.title,t,nil,nil) } label: {
+                VStack(alignment:.leading) { Text(t.title); Text(t.label).font(.caption).foregroundStyle(.secondary) }
+              }
+            }
+          }
+        }
+      }.navigationTitle("转发文字").navigationBarTitleDisplayMode(.inline)
+        .toolbar { Button("关闭") { dismiss() }.disabled(busy) }
+        .alert("发送至 " + label + "？",isPresented:$confirm) {
+          Button("取消",role:.cancel) {}
+          Button("确认发送") {
+            guard !busy else { return }
+            busy = true
+            status = "正在发送…"
+            Task {
+              defer { busy = false }
+              do {
+                try await box.forwardText(snapshot,source:source,target:target,workspace:workspace,provider:provider)
+                status = "已发送至 " + label
+              } catch { status = error.localizedDescription + " 请先检查目标会话，避免重复发送。" }
+            }
+          }
+        } message: { Text(verbatim:String(snapshot.prefix(160))) }
+    }.interactiveDismissDisabled(busy)
+  }
+}
+
+private extension ChatThread {
+  var forwardAvailable:Bool {
+    turn == nil && ["idle","turn_finished","turn_failed","finished","failed"].contains(phase)
+      && (access ?? "").isEmpty
   }
 }

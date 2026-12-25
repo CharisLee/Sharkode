@@ -12,6 +12,7 @@ struct PulseHostApp: App {
     init() {
         #if PILOT_HOST
         PilotJournal.maintain()
+        LiveTrace.maintain()
         if PilotClickProbe.available, let mode = CommandLine.arguments.dropFirst().first,
            mode == "--pilot-test-clicks" || mode == "--pilot-test-marks" {
             PilotClickTrial.runIsolated(compare: mode == "--pilot-test-marks")
@@ -421,6 +422,13 @@ struct HostView: View {
                   .toggleStyle(.switch).disabled(host.savedPairing?.device==nil)
             }
             settingsNote("允许已配对手机读取支持的本机会话、发起任务及审批。会启动已安装的 Codex 和受支持的 ACP 工具。更改范围会断开当前对话。")
+            if host.agentAuto {
+                settingsRow("共享 Antigravity 本地对话正文",icon:"text.bubble") {
+                    Toggle("",isOn:Binding(get:{host.agentGravity},set:{host.updateAgentAccess("gravity",enabled:$0)}))
+                      .toggleStyle(.switch).disabled(host.savedPairing?.device==nil)
+                }
+                settingsNote("允许已配对手机只读查看桌面端和 CLI 留存的最近对话。缺少正文时仍显示摘要。")
+            }
             if host.agentAuto || !host.agentPaths("folders").isEmpty {
                 settingsRow("文件夹访问",icon:"folder") {
                     Button("重新检查") { host.prepareCanvasAccess(recheck:true) }
@@ -528,7 +536,7 @@ struct HostView: View {
                     Text("Sharkode Pilot")
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
-            infoButton("Sharkode Pilot", "用手机直连这台 Mac 的主屏幕，点语音控制选择 Sharkode Pilot。按住说话，松手执行。全屏时从「…」进入语音控制。\n\n语音交给云端听写，指令和目标窗口画面会发送给你配置的模型，可能产生费用。Pilot 会直接操作这台 Mac。再次点语音控制可退出。", $pilotHelp)
+            infoButton("Sharkode Pilot", "用手机直连这台 Mac 的主屏幕，点语音控制选择 Sharkode Pilot。普通模式按住说话，实时交互模式开启免提。全屏时从「…」进入语音控制。\n\n普通模式使用云端听写，实时模式直接向所配置的实时服务发送语音和目标窗口画面，可能产生费用。Pilot 会直接操作这台 Mac。再次点语音控制可退出。", $pilotHelp)
             Button { configuringPilot = true } label: {
                 HStack(spacing: 8) {
                     Spacer(minLength: 0)
@@ -1187,8 +1195,13 @@ private struct PilotSetup: View {
     @State private var editing = false
     @State private var pending = false
     @StateObject private var editor = Workspace()
+    @AppStorage(BailianProfile.mode) private var realtime=false
+    @State private var realtimeEditor=false
 
     static func savedModel() -> String {
+        if UserDefaults.standard.bool(forKey:BailianProfile.mode) {
+            return BailianProfile.saved()?.model ?? ""
+        }
         guard let profile = SecureStore.read(PilotProfile.self, PilotStore.model) else { return "" }
         let workspace = Workspace()
         do { try profile.apply(to: workspace); return workspace.model } catch { return "" }
@@ -1227,12 +1240,27 @@ private struct PilotSetup: View {
                         .labelsHidden().toggleStyle(.switch)
                 }
                 Divider().padding(.vertical, 3)
+                Picker("模型模式",selection:Binding(get:{realtime},set:{value in
+                    if value && BailianProfile.saved()==nil {realtimeEditor=true;return}
+                    realtime=value
+                    model=Self.savedModel()
+                })){
+                    Text("普通视觉").tag(false)
+                    Text("实时交互").tag(true)
+                }.pickerStyle(.segmented).disabled(remote.owner != nil)
+                if realtime {
+                    LiveTraceOptions()
+                    Text("手机确认免提后持续传音和目标窗口画面，直接说话即可操作。退出即停。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                } else {
                 Toggle("说话时提前启动应用", isOn: Binding(get: { remote.prelaunch }, set: { remote.setPrelaunch($0) }))
                     .toggleStyle(.switch).disabled(!remote.allowed)
                 Text("听清打开指令后，可在后台启动应用。取消语音不会关闭已启动的应用。")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false, vertical:true)
+                }
                 setupRow(state.model ? "模型 · " + model : "配置模型", state.model, state.model ? "更改模型" : "去配置",
                          alwaysShow: true, enabled: remote.owner == nil) {
+                    if realtime {realtimeEditor=true;return}
                     if let profile = SecureStore.read(PilotProfile.self, PilotStore.model) { try? profile.apply(to: editor) }
                     editing = true
                 }
@@ -1275,6 +1303,12 @@ private struct PilotSetup: View {
         .interactiveDismissDisabled(pending)
         .onAppear { model = Self.savedModel() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+        .sheet(isPresented:$realtimeEditor,onDismiss:{model=Self.savedModel()}) {
+            BailianSettings {
+                remote.close()
+                realtime=BailianProfile.saved() != nil
+            }
+        }
         .sheet(isPresented: $editing, onDismiss: { editor.key = "" }) {
             PilotModelEditor(lab: editor) { profile in
                 remote.close()
@@ -1458,7 +1492,12 @@ private struct SkySetup:View {
                         credential:SpeechGateway.deviceToken(Host.storedAccount()),
                         permission:{ [weak self] in
                             self?.authorized == true && valid() && watching() && SkyReceiver.current == nil
-                        }) { try? peer.sendMic(reply) }
+                        }) {
+                        if reply.first==42,pilot.owner==channel {
+                            pilot.notifyLive={packet in try? peer.sendMic(packet)}
+                        }
+                        try? peer.sendMic(reply)
+                    }
                     continue
                 }
                 if pilot.owner != nil, d.count == 17, d.first == 1 || d.first == 10 {

@@ -71,6 +71,7 @@ func (h *host) state(frame object) object {
 	if d, ok := h.desktop.(videoDesktop); ok && d.videoReady() {
 		s["mediaPush"] = true
 		s["remoteMicrophone"] = true
+		s["remotePilot"] = true
 		s["switchesVideoWindow"] = true
 		s["supportsVideo"] = true
 		s["supportsLivePreview"] = true
@@ -90,6 +91,7 @@ func (h *host) setAllowed(allowed bool) {
 		h.privacy.allowed = sharingPreference("privacy-allowed")
 	}
 	h.sky.set(false)
+	h.sky.pilot.disable()
 	h.paused = !allowed
 	h.instance = uuid()
 	h.frames = map[string]screenContext{}

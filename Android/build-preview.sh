@@ -8,7 +8,8 @@ D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 mkdir -p "$D"/{classes,dex,assets} build/android-preview
 cp Android/assets/*.agsl "$D/assets/"
-cat Assets.xcassets/ChatDither.dataset/scene.html Android/assets/canvas.html >"$D/assets/canvas.html"
+cp ThirdParty/markdown-it/LICENSE "$D/assets/markdown-it-LICENSE"
+{ echo '<script>'; cat ThirdParty/markdown-it/markdown-it.umd.min.js; echo; echo '</script>'; cat Assets.xcassets/ChatDither.dataset/scene.html Android/assets/canvas.html; } >"$D/assets/canvas.html"
 cp Assets.xcassets/AgentIconsLicense.dataset/LICENSE.txt "$D/assets/AgentIcons-LICENSE.txt"
 python3 - "$D/assets/canvas.html" <<'PYICON'
 import base64,json,pathlib,sys

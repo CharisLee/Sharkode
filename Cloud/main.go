@@ -54,6 +54,7 @@ type lane struct {
 	inflight    map[string]*job
 }
 type gateway struct {
+	private        privateRegistry
 	androidPay     *androidMerchant
 	now            *nowGateway
 	fx             atomic.Pointer[referenceRates]
@@ -440,6 +441,8 @@ func (g *gateway) handler() http.Handler {
 	mux.HandleFunc("POST /v1/enroll/start", g.begin)
 	mux.HandleFunc("POST /v1/enroll/claim", g.complete)
 	mux.HandleFunc("POST /v1/enroll/poll", g.complete)
+	mux.HandleFunc("POST /v1/private-relay/enroll", g.enrollRelay)
+	mux.HandleFunc("POST /v1/private-relay/{device}/{op}", g.privateRelay)
 	mux.HandleFunc("POST /v1/devices/{device}/{op}", g.route)
 	mux.HandleFunc("POST /v1/routes/{device}/{session}/{phase}", g.routeEvent)
 	mux.HandleFunc("GET /v1/preview/{device}/{session}/{role}", g.livePreview)

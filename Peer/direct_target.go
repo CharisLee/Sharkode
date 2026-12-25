@@ -108,6 +108,9 @@ func (t *directTarget) hasResolvedAddress() bool {
 
 // SetDirectTarget sets a local hint for a single paired viewer offer.
 func (p *Link) SetDirectTarget(address string, port int) error {
+	if p.privateOnly {
+		return errors.New("private relay only")
+	}
 	if !ValidDirectTarget(address, port) {
 		return errors.New("invalid direct target")
 	}

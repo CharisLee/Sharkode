@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"sharkode/peer"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -139,7 +140,8 @@ func (s *peerSession) runMedia(h *host, p *peer.Link, media mediaRequest, accoun
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var display atomic.Bool
-	go receiveSky(ctx, p, &h.sky, func() bool { return display.Load() && s.valid(p) })
+	var source atomic.Value
+	go receiveSky(ctx, p, &h.sky, func() bool { return display.Load() && s.valid(p) }, func() string { id, _ := source.Load().(string); return id })
 	changes := make(chan mediaRequest, 1)
 	if media.Selection != "" {
 		go func() {
@@ -236,6 +238,7 @@ func (s *peerSession) runMedia(h *host, p *peer.Link, media mediaRequest, accoun
 				err := p.WriteVideo(meta, avcc, int64(t*90000))
 				writeFailed = err != nil
 				if err == nil {
+					source.Store(active.MediaWindow)
 					display.Store(isDisplay(active.MediaWindow))
 					p.SetSpeakerAllowed(true)
 					h.recordVideoPath("点对点直连")
@@ -374,7 +377,23 @@ func (s *peerSession) signal(ctx context.Context, h *host, server string, req ma
 	if e != nil {
 		return reject("服务地址无效。")
 	}
-	p, e := peer.NewAnswerLink("stun:"+u.Hostname()+":443", args.SDP)
+	stun := "stun:" + u.Hostname() + ":443"
+	var p *peer.Link
+	if node := peer.RelayNodeID(args.SDP); node != "" {
+		if len(accounts) == 0 {
+			return reject("请更新电脑端后使用私有中转。")
+		}
+		owner := accounts[0]
+		ticketCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		ticket, err := owner.postContext(ticketCtx, "private-relay/"+strings.ToLower(owner.Device)+"/host", object{"id": node})
+		cancel()
+		if err != nil {
+			return reject("私有中转授权失败，请刷新节点设置。")
+		}
+		p, e = peer.NewPrivateAnswerLink(stun, args.SDP, string(ticket))
+	} else {
+		p, e = peer.NewAnswerLink(stun, args.SDP)
+	}
 	if e != nil {
 		return reject("直连不可用。")
 	}

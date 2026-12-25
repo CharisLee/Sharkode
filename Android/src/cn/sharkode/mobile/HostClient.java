@@ -59,6 +59,11 @@ final class HostClient {
         AccessDenied(int status){super(status==401?"登录已过期，请在设置中退出并重新登录":"电脑未授权，点此管理设备或重新扫码");this.status=status;}
     }
     static final class Rejected extends IOException { Rejected(String message){super(message);} }
+    volatile String privateRoute="off";
+    boolean allowOfficial(){return privateRoute.equals("off")||privateRoute.endsWith("+official");}
+    JSONObject relayConfig(String op,JSONObject body)throws Exception{
+        return post("private-relay/"+device.toLowerCase(java.util.Locale.ROOT)+"/"+op,body);
+    }
     String deviceId(){return device;}
     String voiceToken(){return token;}
     JSONObject session(String email,String computer,String target)throws Exception {
@@ -79,7 +84,8 @@ final class HostClient {
             c.setReadTimeout(candidates?1600:lease?2200:renew?1800:18000);
             c.setInstanceFollowRedirects(false);
             c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json");
-            if(path.endsWith("/call")&&!routeClient.isEmpty())c.setRequestProperty("X-Sharkode-Client",routeClient);
+            if(path.endsWith("/ticket")){c.setConnectTimeout(1200);c.setReadTimeout(2000);}
+            if((path.endsWith("/call")||path.startsWith("private-relay/"))&&!routeClient.isEmpty())c.setRequestProperty("X-Sharkode-Client",routeClient);
             if(pictureKind!=null)c.setRequestProperty("X-Sharkode-Picture",pictureKind);
             if(route!=null)c.setRequestProperty("X-Sharkode-Video",route);
             if(file)c.setRequestProperty("X-Sharkode-Traffic","attachment");
@@ -87,6 +93,10 @@ final class HostClient {
             if(!token.isEmpty())c.setRequestProperty("Authorization","Bearer "+token);
             try(OutputStream o=c.getOutputStream()){o.write(body.toString().getBytes(UTF_8));}
             int status=c.getResponseCode();
+            if(path.endsWith("/call")){
+                String hint=c.getHeaderField("X-Sharkode-Private");
+                if(hint!=null&&hint.matches("off|only|(auto|first)([+]official)?"))privateRoute=hint;
+            }
             if(status/100==2 && c.getDate()>0)clock=new SignalClock(c.getDate());
             if(status/100!=2&&("email/finish".equals(path)||"email/code".equals(path))){
                 String reason=null;

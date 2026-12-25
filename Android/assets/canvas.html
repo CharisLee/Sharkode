@@ -98,6 +98,13 @@ body{margin:0;background:#101010}
 #choices button .symbol{width:34px;height:34px;filter:drop-shadow(0 2px 4px #0008)}
 #choices button .count{position:absolute;right:5px;bottom:6px;min-width:18px;height:18px;padding:0 4px;border-radius:12px;background:#2e2e2e;font:bold 11px/18px system-ui;color:white}
 #choices button .count.accent{background:var(--orange)}
+.line.assistant{white-space:normal;min-width:0}
+.line :is(p,ul,ol,h1,h2,h3,h4,h5,h6){margin:.45em 0}
+.line :is(ul,ol){padding-inline-start:1.45em}
+.line :is(h1,h2,h3,h4,h5,h6){font-size:1.07em}
+.line h1{font-size:1.28em}
+.line code{background:#ffffff18;border-radius:4px;padding:1px 4px;white-space:pre-wrap}
+.line td,.line th{min-width:6em;max-width:19em;vertical-align:top;overflow-wrap:anywhere}
 .line pre{background:#111c;padding:14px;border:1px solid #ffffff1a;border-radius:14px;overflow:auto;white-space:pre;font:14px/1.6 monospace}
 .line table{display:block;max-width:100%;overflow:auto;border-collapse:collapse;font-size:14px}
 .line td,.line th{padding:6px 10px;border:1px solid #ffffff38}
@@ -141,6 +148,8 @@ body{margin:0;background:#101010}
  #threads button[aria-current=true]{background:#ff96371c;color:var(--orange)}
  #threads small{display:block;font-size:12px;opacity:.65;margin-top:5px}
 }
+.line .forward-link{display:block;margin:6px 0 0 auto;font-size:12px;color:inherit;opacity:.72;background:none;padding:6px;border:none}
+#panel .forward-text{width:100%;box-sizing:border-box;height:32vh;user-select:text;-webkit-user-select:text;resize:none;font:inherit;background:transparent;color:inherit;border:0;white-space:pre-wrap}
 </style>
 <aside id="rail"><input type="search" placeholder="搜索对话" aria-label="搜索侧栏对话"><div id="threads"></div></aside><main id="feed"></main><header id="head" class="glass"></header>
 <div id="tray" hidden></div><footer id="dock"></footer><div id="choices" hidden></div><button id="fan" class="glass" aria-label="切换工具">全部</button>
@@ -159,8 +168,11 @@ function canvasBottom(px=nav){
 for(let event of ['resize','scroll'])window.visualViewport?.addEventListener(event,()=>canvasBottom());
 document.addEventListener('focusin',()=>canvasBottom());
 document.addEventListener('focusout',()=>requestAnimationFrame(()=>canvasBottom()));
+const canvasAliases=new Map([['antigravity','Antigravity'],['antigravityide','Antigravity'],['googleantigravity','Antigravity'],['antigravityacp','Antigravity'],['antigravity桌面','Antigravity'],['deepseekharness','DeepSeek Harness'],['opencode','OpenCode'],['opencodedesktop','OpenCode'],['code','VS Code'],['vscode','VS Code'],['visualstudiocode','VS Code'],['muse','Muse'],['metamuse','Muse'],['musefrommeta','Muse']]);
 function groupName(row){
  let name=(row.provider||'').trim();
+ const alias=canvasAliases.get(name.toLowerCase().replace(/[\s-]/g,''));
+ if(alias)return alias;
  return !name||/^(?:openai[ -]*)?(?:chatgpt|codex)(?:[.]app)?$/i.test(name)?'Codex':name
 }
 function symbol(parent,name){
@@ -231,7 +243,7 @@ function drawThreads(){
 }
 function header(){
  head.classList.remove("branded");head.replaceChildren();
- if(room){btn(head,'返回',backCanvas,'back');btn(head,'切换侧栏',()=>document.body.classList.toggle('folded'),null,'railToggle').innerHTML='<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M10 4v16"/></svg>';node(head,'span',room.title);if(room.provider!==independent&&!room.access&&(!windowsHost||room.owned)&&!room.liveID)btn(head,'模型',models,'model');if(!room.liveID){btn(head,'提问时间线',()=>timeline(),'time');if(room.provider!==independent&&!room.access)btn(head,'任务提醒',()=>reminders(room),'bell',watched.has('chat/'+room.key)?'red':'')}return}
+ if(room){btn(head,'返回',backCanvas,'back');btn(head,'切换侧栏',()=>document.body.classList.toggle('folded'),null,'railToggle').innerHTML='<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M10 4v16"/></svg>';node(head,'span',room.title);if(room.provider!==independent&&!room.access&&(!windowsHost||room.owned)&&!room.liveID)btn(head,'模型',models,'model');if(room.liveID&&!room.access)btn(head,'Core',()=>Shark.remoteWindow());if(!room.liveID&&(room.canSearch||!room.access&&!(windowsHost&&room.desktopTextOnly)))btn(head,'提问时间线',()=>timeline(),'time');if(!room.liveID&&!room.access&&!(windowsHost&&room.desktopTextOnly)){if(room.provider!==independent&&!room.access)btn(head,'任务提醒',()=>reminders(room),'bell',watched.has('chat/'+room.key)?'red':'')}return}
  btn(head,'',()=>welcome(false)).id='brand';alignBrand();node(head,'span');
  btn(head,'工具与接入',setup,'setup');btn(head,'搜索',()=>{head.classList.remove("branded");head.replaceChildren();let field=node(head,'input');field.placeholder='搜索对话';field.value=query;cards();field.oninput=()=>{query=field.value;cards()};field.focus();btn(head,'取消',()=>{query='';header();cards()})},'search');
  btn(head,'全局关注',globalWatch,'bell',watched.size?'red':'')
@@ -243,7 +255,7 @@ function setup(){
  for(let name of tools){let label=node(panel,'p',name+'  ·  '+rooms.filter(x=>groupName(x)===name).length+' 个会话');symbol(label,name)}
  for(let info of detected)node(panel,'p',info);
  node(panel,'b','手动接入');
- node(panel,'p',windowsHost?'在电脑「连接与隐私」中允许 Canvas，并登录 Codex。':'在 Mac 上打开 Sharkode Host 的「连接与隐私 → AI 对话」，开启自动发现，或手动添加项目、ACP 程序或 JSONL 记录。');
+ node(panel,'p',windowsHost?'在 Windows「连接与隐私」中允许 Canvas。查看 Antigravity 等应用请开启「共享其他 AI 窗口与摘要」，打开目标窗口后刷新。':'在 Mac 上打开 Sharkode Host 的「连接与隐私 → AI 对话」，开启自动发现，或手动添加项目、ACP 程序或 JSONL 记录。');
  btn(panel,'切换到远控并选择应用窗口',()=>Shark.remoteWindow());
  btn(panel,'重新扫描',()=>{closeSheet();list()})
 }
@@ -273,7 +285,7 @@ function cards(){
   let b=btn(parent,r.title||'打开对话',()=>enter(r),null,'card '+(big?'hero':'compact'));b.replaceChildren();
   let line=node(b,'div','','meta');
   symbol(line,groupName(r));node(line,big?'span':'b',big?(r.project||groupName(r)):(r.title||'新对话'));
-  let status=r.liveID?'当前窗口':statusText[r.phase];
+  let status=r.liveID?'当前窗口':r.access||statusText[r.phase];
   node(line,'small',status?'●  '+status:r.access||relative(r.updated),status?'accent':'quiet');
   if(big)node(b,'b',r.title||'新对话');
   node(b,'p',summary(r.preview)||groupName(r))
@@ -300,7 +312,7 @@ function cards(){
   let placeholder=node(feed,'div','','card');
   if(loading||!serial){placeholder.classList.add('mist');return}
   node(placeholder,'b',query?'没有匹配的对话':'暂时没有会话');
-  if(!query)node(placeholder,'p','请在电脑端开启会话访问，或从已有项目新建对话。')
+  if(!query)node(placeholder,'p',windowsHost?'在 Windows 端允许 Canvas，查看其他应用请开启「共享其他 AI 窗口与摘要」。':'请在电脑端开启会话访问，或从已有项目新建对话。')
  }
  if(cursor)btn(feed,'更多对话',()=>list(cursor));
  feed.scrollTop=y
@@ -328,79 +340,146 @@ async function list(next){
  }catch(e){if(epoch===stamp){loading=false;warn(e);if(!rooms.length){feed.replaceChildren();btn(feed,'重新连接',()=>list(),null,'card')}}}
  finally{if(epoch===stamp&&!target){loading=false;schedule()}}
 }
+let eventCursor,readGeneration=0;
+function sleepCanvas(){
+ sleeping=true;clearTimeout(timer);eventCursor=null;
+ if(room){
+  stopMic();
+  if(dirty)saveDraft();
+  // Ignore any older in-flight read, without discarding the receipt of a send.
+  readGeneration++;loading=false
+ }
+}
+function wakeCanvas(){
+ sleeping=false;
+ if(room){if(!sending)read()}
+ else if(!el('welcome')&&!head.querySelector('input'))list()
+ else schedule()
+}
 function schedule(){
- clearTimeout(timer);if(!sleeping)timer=setTimeout(()=>room?read():list(),room?(room.phase==='running'?1200:3500):60000)
+ clearTimeout(timer);if(!sleeping)timer=setTimeout(()=>room?read():list(),room?(room.phase==='running'?(eventCursor?100:1200):3500):60000)
 }
 let edge;
 feed.addEventListener('touchstart',e=>{edge=room&&e.touches[0].clientX<28?e.touches[0]:null},{passive:true});
 feed.addEventListener('touchend',e=>{let t=e.changedTouches[0];if(edge&&t.clientX-edge.clientX>85&&Math.abs(t.clientY-edge.clientY)<45)backCanvas();edge=null},{passive:true});
 function enter(r){
+ eventCursor=null;
  closeSheet();if(!room)homeY=feed.scrollTop;epoch++;room=r;dirty=false;draft=drafts.get(r.id)||'';if(!drafts.has(r.id))Shark.readDraft?.(r.id,epoch);lines=[];model=effort=question=revision=null;more=false;selectedFiles=[];loading=false;fan.hidden=true;choices.hidden=true;
  document.body.classList.add('detail');feed.replaceChildren();
  for(let i=0;i<4;i++)node(feed,'div','','mist '+(i%2?'right':''));
  drawThreads();paintTray();header();compose(!!draft);progress();fade();read();
- if(r.provider!==independent&&!r.liveID&&!r.access)rpc('watch',{key:r.key}).then(flags=>{
+ if(r.provider!==independent&&!r.liveID&&!r.access&&!(windowsHost&&r.desktopTextOnly))rpc('watch',{key:r.key}).then(flags=>{
   if(room?.id!==r.id)return;
   if(Object.values(flags).some(Boolean))watched.add('chat/'+r.key);else watched.delete('chat/'+r.key);
   header()
  }).catch(()=>{})
 }
+// Render only known token types. Model text never becomes HTML or an image request.
+const md=window.markdownit({html:false,linkify:false,maxNesting:16});
+const tags=new Set('p h1 h2 h3 h4 h5 h6 ul ol li table thead tbody tr th td blockquote strong em s a'.split(' '));
 function rich(n,text){
- const rows=text.split('\n');
- const cells=line=>line.trim().replace(/^\||\|$/g,'').split('|').map(c=>c.trim());
- for(let i=0;i<rows.length;i++){
-  let line=rows[i];
-  if(line.startsWith('\x60\x60\x60')){
-   let code=[];while(++i<rows.length&&!rows[i].startsWith('\x60\x60\x60'))code.push(rows[i]);
-   node(n,'pre',code.join('\n'));continue
+ if(text.length>65536){n.textContent=text;return}
+ const fragment=document.createDocumentFragment(),stack=[fragment];
+ let count=0;
+ function append(tokens){
+  for(const t of tokens){
+   if(++count>4500)throw Error('large reply');
+   const p=stack[stack.length-1];
+   if(t.type==='inline'){append(t.children);continue}
+   if(t.hidden)continue;
+   if(t.nesting){
+    if(!tags.has(t.tag))continue;
+    if(t.nesting<0){stack.pop();continue}
+    const item=node(p,t.tag==='strong'?'b':t.tag);
+    if(t.tag==='a'){
+     const url=t.attrGet('href')||'';
+     if(/^https?:\/\//i.test(url))item.onclick=()=>Shark.openLink(url)
+    }
+    if(t.tag==='ol')item.start=Number(t.attrGet('start'))||1;
+    if(t.tag==='td'||t.tag==='th'){
+     const align=t.attrGet('style')?.match(/^text-align:(left|center|right)$/);
+     if(align)item.style.textAlign=align[1]
+    }
+    stack.push(item);continue
+   }
+   if(t.type==='fence'||t.type==='code_block')node(p,'pre',t.content.replace(/\n$/,''));
+   else if(t.type==='code_inline')node(p,'code',t.content);
+   else if(t.type==='hr')node(p,'hr');
+   else if(t.type==='softbreak'||t.type==='hardbreak')node(p,'br');
+   else p.append(document.createTextNode(t.content))
   }
-  if(line.includes('|')&&rows[i+1]?.includes('|')&&cells(rows[i+1]).every(x=>/^:?-{3,}:?$/.test(x))){
-   let table=node(n,'table');let row=node(table,'tr');
-   for(let c of cells(line))inline(node(row,'th'),c);i++;
-   while(i+1<rows.length&&rows[i+1].includes('|')){row=node(table,'tr');for(let c of cells(rows[++i]))inline(node(row,'td'),c)}
-   continue
-  }
-  if(line.startsWith('> ')){inline(node(n,'blockquote'),line.slice(2));continue}
-  inline(n,line.replace(/^[-*] /,'• '));if(i<rows.length-1)n.append(document.createTextNode('\n'))
  }
-}
-function inline(n,text){
- for(let part of text.split(/(\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\*\*[^*]+\*\*|\x60[^\x60]+\x60|^#{1,6} .+$)/gm)){
-  if(part.startsWith('[')&&part.includes('](http')&&part.endsWith(')')){
-    let j=part.indexOf(']('),url=part.slice(j+2,-1);
-    if(/^https?:\/\//.test(url)){let a=node(n,'a',part.slice(1,j));a.onclick=()=>Shark.openLink(url);continue}
-  }
-  if(part.startsWith('**')&&part.endsWith('**'))node(n,'b',part.slice(2,-2));
-  else if(part.startsWith('\x60')&&part.endsWith('\x60'))node(n,'code',part.slice(1,-1));
-  else if(/^#+ /.test(part))node(n,'b',part.replace(/^#+ /,''));
-  else n.append(document.createTextNode(part))
- }
+ try{append(md.parse(text,{}));n.append(fragment)}
+ catch(_){n.textContent=text}
 }
 function paint(older){
  let pos=feed.scrollTop,h=feed.scrollHeight,bottom=h-pos-feed.clientHeight<84;
- feed.replaceChildren();
- for(let l of lines){let n=node(feed,'div','','line '+(l.role==='user'?'user':l.role==='tool'?'tool':'assistant'));n.dataset.id=l.id;if(l.role==='user')n.textContent=l.text;else rich(n,l.text)}
+ // Preserve unchanged Markdown trees, selections and horizontal table scroll offsets.
+ const existing=new Map();
+ for(const n of [...feed.children]){
+  if(n.dataset.id!==undefined)existing.set(n.dataset.id,n);else n.remove()
+ }
+ let cursor=feed.firstElementChild;
+ for(const l of lines){
+  let n=existing.get(l.id);
+  existing.delete(l.id);
+  if(!n){n=document.createElement('div');n.dataset.id=l.id}
+  if(n!==cursor)feed.insertBefore(n,cursor);
+  if(n.canvasText!==l.text||n.canvasRole!==l.role){
+   n.className='line '+(l.role==='user'?'user':l.role==='tool'?'tool':'assistant');
+   n.replaceChildren();
+   if(l.role==='user')n.textContent=l.text;else rich(n,l.text);
+   if(l.role!=='tool'&&l.text)btn(n,'转发',()=>forwardSelection(l.text),null,'forward-link');
+   n.canvasText=l.text;n.canvasRole=l.role
+  }
+  cursor=n.nextElementSibling
+ }
+ for(const n of existing.values())n.remove();
+ if(room?.canvasNotice)node(feed,'small',room.canvasNotice,'quiet');
  if(question)btn(feed,question.title||'需要回复',decision,null,'card');
  feed.scrollTop=older?pos+feed.scrollHeight-h:bottom?feed.scrollHeight:pos
 }
 async function read(older=false){
  if(!room||loading||sending||sleeping)return;
- let stamp=epoch;loading=true;
+ let stamp=epoch,generation=++readGeneration;loading=true;
  try{
-  let r=await rpc('read',{before:older?lines[0]?.id:undefined,revision:older?undefined:revision});
-  if(epoch!==stamp)return;
+  const before=older?lines[0]?.id:undefined;
+  let r=await rpc('read',{eventCursor:older?undefined:eventCursor,before,offsets:{},revision:older?undefined:revision});
+  if(epoch!==stamp||generation!==readGeneration)return;
+  while(r.partialLine){
+   const last=r.lines.at(-1);
+   if(!last?.text||r.thread&&r.thread.id!==room.id)throw '会话已变化，请刷新列表。';
+   const pos=JSON.parse(Shark.linePosition(last.text));
+   if(!pos||pos.count>4194304)throw '消息过长，请在电脑查看。';
+   const next=await rpc('read',{before,offsets:{[last.id]:pos}});
+   if(epoch!==stamp||generation!==readGeneration)return;
+   const tail=next.lines.at(-1);
+   if(next.thread&&next.thread.id!==room.id||tail?.id!==last.id||tail.role!==last.role||tail.offset!==pos.count||!tail.text)
+    throw '历史消息已变化，请重新加载。';
+   tail.text=last.text+tail.text;delete tail.offset;r=next
+  }
+  if(r.thread && r.thread.id!==room.id)throw '会话已变化，请刷新列表。';
+  if(new Set(r.lines.map(x=>x.id)).size!==r.lines.length)throw '消息编号重复，请刷新会话。';
   if(!lines.length||older)more=r.more;
   let map=new Map(lines.map(x=>[x.id,x])),changed=false;
+  // Reconnect may skip a whole page. Do not silently join non-contiguous history.
+  if(!older&&r.more&&map.size&&r.lines.length&&!r.lines.some(x=>map.has(x.id))){
+   map.clear();more=true;changed=true
+  }
   if(room.liveID&&r.revision!==revision){map.clear();changed=true;if(r.note)warn(r.note)}
-  for(let x of r.lines){if(map.get(x.id)?.text!==x.text)changed=true;map.set(x.id,x)}
+  for(let x of r.lines){if(map.get(x.id)?.text!==x.text||map.get(x.id)?.role!==x.role)changed=true;map.set(x.id,x)}
   if(!older){
    el('flight').hidden=!r.waitingForDesktop;
-   revision=r.revision;
+   revision=r.revision;eventCursor=r.eventCursor;
    if(r.thread){
-    let accessChanged=room.access!==r.thread.access,renamed=room.title!==r.thread.title;room=r.thread;syncSend();
+    if(windowsHost&&r.thread.desktopTextOnly){
+     r.thread.canvasNotice=r.note||'';
+     if(room.canvasNotice!==r.thread.canvasNotice)changed=true
+    }
+    let accessChanged=room.access!==r.thread.access,searchChanged=room.canSearch!==r.thread.canSearch,renamed=room.title!==r.thread.title;room=r.thread;syncSend();
     let item=rooms.find(x=>x.id===room.id);
     if(item)Object.assign(item,room);
-    if(accessChanged||renamed){header();drawThreads()}
+    if(accessChanged||renamed||searchChanged){header();drawThreads()}
     if(accessChanged)compose(!!draft)
    }
    if(question?.id!==r.question?.id){if(panel.classList.contains("decision"))closeSheet();question=r.question;syncSend();changed=true}
@@ -411,11 +490,12 @@ async function read(older=false){
    lines=older?[...new Map([...r.lines,...lines].map(x=>[x.id,x])).values()]:[...map.values()];
    paint(older);if(first){feed.scrollTop=feed.scrollHeight;fade()}
   }
- }catch(e){if(stamp===epoch){
+ }catch(e){if(stamp===epoch&&generation===readGeneration){
+   eventCursor=null;
    if(!lines.length){feed.replaceChildren();btn(feed,'重新读取对话',()=>read(),null,'card')}
    warn(e)
   }}
- finally{if(epoch===stamp){loading=false;schedule()}}
+ finally{if(epoch===stamp&&generation===readGeneration){loading=false;schedule()}}
 }
 feed.onscroll=()=>{if(room&&feed.scrollTop<50&&more&&!loading)read(true);else if(!room&&cursor&&!loading&&feed.scrollHeight-feed.clientHeight-feed.scrollTop<200)list(cursor)};
 const tray=el('tray');
@@ -435,11 +515,11 @@ function uploadProgress(i,count,percent){
  if(!sending)return;
  tray.replaceChildren();btn(tray,'正在上传 '+i+'/'+count+' · '+percent+'%   停止',()=>Shark.cancelUpload(),null,'glass')
 }
-function canSend(){return !!room&&!sending&&!voice&&!question&&(room.phase!=='running'||(room.provider||'Codex')==='Codex')&&!!(draft.trim()||selectedFiles.length)&&new TextEncoder().encode(draft).length<=12000}
+function canSend(){return !!room&&!room.access&&!sending&&!voice&&!question&&(room.phase!=='running'||(room.provider||'Codex')==='Codex')&&!!(draft.trim()||selectedFiles.length)&&new TextEncoder().encode(draft).length<=12000}
 function syncSend(){let b=el('send');if(b)b.disabled=!canSend()}
 function compose(edit){
  if(room?.access){
-  dock.className='glass';dock.replaceChildren();btn(dock,'在 Core 中打开电脑窗口',()=>Shark.remoteWindow());return
+  dock.className='glass';dock.replaceChildren();node(dock,'small',room.access);btn(dock,'在 Core 中选择电脑窗口',()=>Shark.remoteWindow());return
  }
  dock.replaceChildren();dock.className='glass';
  if(room?.provider!==independent)btn(dock,'＋',extras).setAttribute('aria-label','附件与操作');
@@ -460,6 +540,17 @@ function compose(edit){
    }
   };
   field.value=draft;
+  const transfer=btn(dock,'转发',()=>forwardSelection(fragment,true));
+  let fragment='';
+  transfer.hidden=true;
+  transfer.onmousedown=e=>e.preventDefault();
+  const selectedDraft=()=>{
+   fragment=field.value.slice(field.selectionStart,field.selectionEnd);
+   transfer.hidden=!fragment.trim()
+  };
+  field.addEventListener('select',selectedDraft);
+  field.addEventListener('input',selectedDraft);
+  field.addEventListener('selectionchange',selectedDraft);
   field.oninput=()=>{draft=field.value;changeDraft();field.style.height='auto';field.style.height=field.scrollHeight+'px';syncSend();if(new TextEncoder().encode(draft).length>12000)warn('消息过长，请分段发送。')}
  }else{
   let mic=btn(dock,'按住说话',()=>{});mic.id='mic';let y,cancel;
@@ -486,7 +577,7 @@ async function send(){
  saveDraft();let text=draft,stamp=++epoch,id=Shark.messageID();loading=false;sending=true;syncSend();progress();el('flight').hidden=false;
  try{
   let r;
-  try{r=await rpc('send',{id,revision:room.liveID?revision:undefined,text:text||'请查看附件。',prompt:room.turn,modelID:model||undefined,effort:effort||undefined,fileIDs:selectedFiles.some(f=>f.local)?selectedFiles.filter(f=>f.local).map(f=>f.id):undefined,macIDs:selectedFiles.some(f=>!f.local)?selectedFiles.filter(f=>!f.local).map(f=>f.id):undefined})}
+  try{r=await rpc('send',{id,revision:room.liveID||(windowsHost&&room.desktopTextOnly)?revision:undefined,text:text||'请查看附件。',prompt:room.turn,modelID:model||undefined,effort:effort||undefined,fileIDs:selectedFiles.some(f=>f.local)?selectedFiles.filter(f=>f.local).map(f=>f.id):undefined,macIDs:selectedFiles.some(f=>!f.local)?selectedFiles.filter(f=>!f.local).map(f=>f.id):undefined})}
   catch(err){
    let receipt=await rpc('receipt',{id}).catch(()=>null);
    if(receipt?.receipt!=='accepted')throw err;r=receipt
@@ -513,19 +604,50 @@ async function models(){
   sheet('思考等级');for(let level of ['默认',...m.efforts])btn(panel,level,()=>{effort=level==='默认'?null:level;closeSheet()})
  })
 }
-async function timeline(before){
- let r=await rpc('read',{timeline:true,before});
- if(!before)sheet('提问时间线');
- if(!r.lines.length)node(panel,'p','暂无提问');
- for(let l of r.lines)btn(panel,summary(l.text),async()=>{
-  closeSheet();let stamp=epoch;
-  while(!lines.some(x=>x.id===l.id)&&more&&!loading&&epoch===stamp){
-   let first=lines[0]?.id;await read(true);if(first===lines[0]?.id)break
+async function timeline(){
+ sheet('提问时间线');
+ let stamp=epoch,version=0,delay,field,seen=new Set();
+ if(room.canSearch){
+  field=node(panel,'input');field.type='text';field.placeholder='搜索提问和回答';
+  field.setAttribute('aria-label',field.placeholder);
+  field.oninput=()=>{clearTimeout(delay);version++;results.replaceChildren();delay=setTimeout(()=>load(),300)}
+ }
+ const results=node(panel,'div');
+ const current=v=>stamp===epoch&&v===version&&results.isConnected;
+ async function jumpTo(id){
+  if(stamp!==epoch)return;
+  closeSheet();
+  while(epoch===stamp&&!sleeping&&!sending&&!lines.some(x=>x.id===id)&&more){
+   if(loading){await new Promise(done=>setTimeout(done,80));continue}
+   const first=lines[0]?.id;await read(true);if(first===lines[0]?.id)break
   }
-  let n=[...feed.children].find(x=>x.dataset.id===l.id);
+  if(epoch!==stamp)return;
+  const n=[...feed.children].find(x=>x.dataset.id===id);
   if(n)n.scrollIntoView({block:'center',behavior:'smooth'});else warn('请稍后再试')
- });
- if(r.more&&r.lines.length)btn(panel,'更早提问',async n=>{await timeline(r.lines.at(-1).id);n.remove()})
+ }
+ async function load(before){
+  const v=++version,term=field?.value.trim()||'';
+  if(!before){seen.clear();results.replaceChildren()}
+  const progress=node(results,'p','正在读取…');
+  try{
+   const r=await rpc('read',{timeline:true,before,searchText:term||undefined});
+   if(!current(v))return;
+   if(r.thread&&r.thread.id!==room.id||term&&r.cursor!=='matches')throw '请刷新会话后重试。';
+   progress.remove();let last;
+   for(const l of r.lines){
+    if(!l.id||seen.has(l.id)||l.role!=='user'&&!(term&&l.role==='assistant'))continue;
+    seen.add(l.id);last=l.id;
+    btn(results,(term?(l.role==='user'?'我 · ':'助手 · '):'')+summary(l.text),()=>jumpTo(l.id))
+   }
+   const next=r.searchBefore||last;
+   if(r.more&&next&&next!==before)btn(results,term?'继续搜索更早记录':'加载更早记录',n=>{n.remove();return load(next)});
+   else if(!seen.size)node(results,'p',term?'未找到相关消息':'暂无提问')
+  }catch(e){
+   if(!current(v))return;
+   progress.textContent=String(e);btn(results,'重试',n=>{n.remove();progress.remove();return load(before)})
+  }
+ }
+ await load()
 }
 async function reminders(item){
  let flags=await rpc('watch',{key:item.key});sheet('任务提醒');
@@ -533,6 +655,7 @@ async function reminders(item){
   let b=btn(panel,'',()=>{flags[k]=!flags[k];render()});
   function render(){b.textContent=(flags[k]?'✓   ':'○   ')+label;b.classList.toggle('accent',flags[k])}render()
  }
+ node(panel,'p','开启本轮回复完成提醒后，运行状态可在通知栏静默显示，需服务端支持。');
  btn(panel,'保存 · 24 小时',()=>setWatch(item,flags))
 }
 async function setWatch(item,flags){
@@ -603,7 +726,64 @@ function extras(){
  }
  if(selectedFiles.length)btn(panel,'移除附件 ('+selectedFiles.length+')',()=>{selectedFiles=[];Shark.clearFiles();paintTray();closeSheet()});
  if(room.turn)btn(panel,'停止当前任务',()=>action('interrupt','',room.turn));
- btn(panel,'提问时间线',()=>timeline()).hidden=!!room.liveID;if(draft)btn(panel,'清空草稿',()=>{draft='';dirty=true;saveDraft();compose(false);closeSheet()})
+ btn(panel,'提问时间线',()=>timeline()).hidden=!!room.liveID||!room.canSearch&&!!(windowsHost&&room.desktopTextOnly);if(draft)btn(panel,'清空草稿',()=>{draft='';dirty=true;saveDraft();compose(false);closeSheet()})
+}
+function forwardAvailable(t){
+ return t&&!t.turn&&['idle','turn_finished','turn_failed','finished','failed'].includes(t.phase)&&!t.access
+}
+let forwarding=false;
+function forwardSelection(message,preselected=false){
+ if(forwarding||sending)return;
+ const source=room.id,stamp=epoch;
+ sheet('长按选择要转发的文字');
+ const area=node(panel,'textarea',message,'forward-text');
+ area.readOnly=true;
+ const hint=node(panel,'p','仅发送选中文字，不附带文件。');
+ const next=btn(panel,'选择目标',()=>{
+  const text=area.value.slice(area.selectionStart,area.selectionEnd);
+  if(!text.trim()||new TextEncoder().encode(text).length>12000){hint.textContent='请选中文字，最多 12000 字节';return}
+  function choose(label,target,create){
+   sheet('发送至 '+label+'？');
+   node(panel,'p',text).style.whiteSpace='pre-wrap';
+   btn(panel,'确认发送',async b=>{
+    if(forwarding||sending||stamp!==epoch||source!==room?.id||!b.isConnected)return;
+    b.disabled=true;forwarding=true;
+    const result=node(panel,'p','正在发送…');
+    try{
+     const id=target?.id||(await rpc('create',{thread:'',...create})).thread?.id;
+     if(!id||id===source||stamp!==epoch)throw '无法确认目标会话';
+     const page=await rpc('read',{thread:id});
+     const t=page.thread;
+     if(!forwardAvailable(t)||t.id!==id||page.question||stamp!==epoch||room?.id!==source)throw '目标忙碌或不可用，未发送';
+     const request=Shark.messageID();
+     let r=await rpc('send',{thread:id,id:request,text,revision:t.liveID||(windowsHost&&t.desktopTextOnly)?page.revision:undefined}).catch(()=>null);
+     for(let attempt=0;attempt<3&&!['accepted','rejected'].includes(r?.receipt);attempt++){
+      result.textContent='正在确认送达…';
+      await new Promise(resolve=>setTimeout(resolve,550));
+      if(stamp!==epoch||room?.id!==source)break;
+      r=await rpc('receipt',{thread:id,id:request}).catch(()=>null)
+     }
+     if(r?.receipt!=='accepted')throw r?.receipt==='rejected'?'电脑已拒绝发送':'送达状态待确认，未自动重发';
+     result.textContent='已发送至 '+label;
+    }catch(e){result.textContent=String(e)+'。请先检查目标会话，避免重复发送。'}
+    finally{forwarding=false;if(!result.isConnected)warn(result.textContent)}
+   });
+   btn(panel,'关闭',closeSheet)
+  }
+  sheet('选择目标');
+  for(const provider of providers)btn(panel,'新建 · '+provider,()=>{
+   if(provider===independent)return choose('新建 · '+provider,null,{provider});
+   sheet('选择工作目录');
+   if(!projects.length)node(panel,'p','请先在电脑上添加项目。');
+   for(const p of projects)btn(panel,p.name,()=>choose('新建 · '+provider+' · '+p.name,null,{provider,workspace:p.id}))
+  });
+  node(panel,'p','已有空闲对话');
+  for(const t of rooms.filter(t=>t.id!==source&&forwardAvailable(t))){
+   const label=[groupName(t),t.project,t.title].filter(Boolean).join(' · ');
+   btn(panel,label,()=>choose(label,t))
+  }
+ })
+ if(preselected){area.setSelectionRange(0,area.value.length);next.click()}
 }
 function create(){
  sheet('新对话');

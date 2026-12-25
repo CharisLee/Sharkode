@@ -108,7 +108,7 @@ final class RemoteStage extends ViewGroup {
         updateSymbol(speaker,app.speaker.enabled()?"output_on":"output_off",app.speaker.enabled()?"关闭电脑声音":"收听电脑声音");
         ((android.widget.ImageButton)speaker).setColorFilter(!app.speaker.enabled()?0xff18181a:app.speaker.ready()?0xff5856d6:0xffb46f10);
         String label=app.sky.title();
-        String symbol=app.sky.windows||(app.sky.enabled&&!app.sky.pilot)?"sky_sparkles":"pilot_outline";
+        String symbol=(app.sky.enabled&&!app.sky.pilot)?"sky_sparkles":"pilot_outline";
         if(!(label+symbol).equals(skyButton.getTag())){
             skyButton.setImageResource(app.drawableId(symbol));
             skyButton.setTag(label+symbol);skyButton.setContentDescription(label);

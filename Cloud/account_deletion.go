@@ -171,6 +171,9 @@ func (g *gateway) eraseMarked(u string) error {
 					return err
 				}
 			}
+			if err := bucket(tx, "settings").Delete([]byte("private-turn/" + u)); err != nil {
+				return err
+			}
 			return bucket(tx, "accounts").Delete([]byte(u))
 		}); e != nil {
 			return e

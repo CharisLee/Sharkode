@@ -81,7 +81,7 @@ struct PilotFrame {
 
 // Fixed categories only. Do not echo model output, window text or user content
 // into diagnostics or feed a rejected action back into the correction prompt.
-private enum ActionIssue: String, Error {
+enum ActionIssue: String, Error {
   case format, parameter, unsupported, target, route, shortcut, evidence
   var reason: String {
     switch self {

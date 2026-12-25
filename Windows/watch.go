@@ -17,7 +17,7 @@ func agentName(app string) string {
 		return "Muse"
 	case "cursor":
 		return "Cursor"
-	case "antigravity", "antigravity ide", "google antigravity":
+	case "antigravity", "anti gravity", "antigravity ide", "google antigravity":
 		return "Antigravity"
 	case "deepseek harness", "deepseek-harness", "deepseekharness":
 		return "DeepSeek Harness"

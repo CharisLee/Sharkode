@@ -841,11 +841,12 @@
   // to one connection, each press has its own ID and numbered PCM frames.
   struct PilotPress {
     let id: Data
+    var continuous=false
     private(set) var frames = 0
     private(set) var last = ContinuousClock.now
     mutating func append(_ packet: Data) -> Data? {
       guard packet.count == 661, packet.first == 28, Data(packet[1..<17]) == id,
-        frames < 80 * 50, Self.index(packet) == frames
+        frames < (continuous ? Int(UInt32.max):80 * 50), Self.index(packet) == frames
       else { return nil }
       frames += 1
       last = .now
@@ -943,6 +944,16 @@
     private var failureAt = ContinuousClock.now
     private var badge = PilotBadgePanel()
     private var lastBadge: PilotBadge?
+    private var realtime:BailianProfile?
+    private var turn:BailianTurn?
+    var notifyLive:((Data)->Void)?
+    private func endTurn(){
+      turn?.stop();turn=nil
+    }
+    private func accept(_ bytes:Data)->Bool {
+      if realtime != nil {return turn?.push(bytes) == true}
+      return speech.pushPacket(bytes)
+    }
     private let speech = CloudSpeech()
     private var token: String?
     private var validator: (() -> Bool)?
@@ -953,6 +964,7 @@
     }
     func close(_ channel: UUID? = nil) {
       guard owner != nil, channel == nil || owner == channel else { return }
+      endTurn();realtime=nil;notifyLive=nil
       owner = nil
       stableLead = ""
       warmed = false
@@ -973,6 +985,7 @@
       lastBadge = nil
     }
     private func abort(_ message: String?) {
+      endTurn()
       live?.discardRemoteSpeech()
       stableLead = ""
       warmed = false
@@ -989,7 +1002,7 @@
         return
       }
       if let press,
-        press.last.duration(to: .now) > (finalizing ? .seconds(12) : .seconds(2))
+        press.last.duration(to: .now) > (finalizing ? .seconds(12) : (press.continuous ? .seconds(5):.seconds(2)))
       {
         abort("声音中断，请重说")
       }
@@ -1021,10 +1034,16 @@
       guard permission() else { return 4 }
       if let owner { return owner == channel && id == mode ? 21 : 27 }
       let control = LiveControl()
+      let useLive=defaults.bool(forKey:BailianProfile.mode)
+      let profile=useLive ? BailianProfile.saved():nil
+      if useLive {
+        guard let profile,(try? profile.request()) != nil else{return 26}
+      } else {
       do { try PilotStore.restore(control, modelKey: modelKey, defaults: defaults) } catch {
         return 26
       }
       guard control.continuous, control.vision, control.interpret else { return 26 }
+      }
       control.setup()
       guard control.hotkey else {
         control.teardown()
@@ -1033,6 +1052,7 @@
       control.remoteStop = { [weak self] in self?.close(channel) }
       shortcut = control.hotkeyText
       validator = permission
+      realtime=profile
       token = credential
       live = control
       owner = channel
@@ -1055,7 +1075,44 @@
       // background launch may precede release, never input or model dispatch.
       live.pauseForRemoteSpeech()
       abort(nil)
-      press = PilotPress(id: id)
+      press = PilotPress(id: id,continuous:realtime != nil)
+      if let realtime {
+        do {
+          let current=try BailianTurn(realtime,tools:live.remoteLiveTools())
+          turn=current
+          current.permitted={ [weak self] in
+            guard let self,self.press?.id==id,self.allowed,self.validator?()==true,
+                  self.lastContact.duration(to:.now) < .seconds(8) else{return false}
+            return self.systemAccess()
+          }
+          current.onTranscript={ [weak self] text in
+            guard let self,self.press?.id==id,let live=self.live else{return nil}
+            live.captions.transcript(text)
+            guard let change=CaptionChange.conversation(text,enabled:live.captionsOn) else{return nil}
+            live.changeCaption(change,request:text)
+            return live.status
+          }
+          current.notice={ [weak self] text in
+            guard let self,self.press?.id==id else{return}
+            self.notifyLive?(Data([46])+id+Data(text.utf8))
+          }
+          current.complete={ [weak self] message,ok in
+            guard let self,self.press?.id==id else{return}
+            self.live?.captions.answer(message)
+            var bytes=Data()
+            for character in message {
+              let next=Data(String(character).utf8)
+              if bytes.count+next.count>675 {bytes.append(Data("…".utf8));break}
+              bytes.append(next)
+            }
+            self.notifyLive?(Data([ok ? 44:45])+id+bytes)
+            if !ok {self.abort(message)}
+          }
+          current.start()
+          tick()
+          return 2
+        }catch{abort(BailianLink.message(error));return 29}
+      }
       do {
         _ = try speech.start(
           format: format, pushToTalk: true, deviceToken: token, server: endpoint,
@@ -1114,7 +1171,7 @@
       func reply(_ kind: UInt8) -> Data { Data([kind]) + id }
       if code == 20 && packet.count == 17 {
         let result = start(channel, id, credential: credential(), permission: permission)
-        if result == 21 { live?.remoteDisplay(display) }
+        if result == 21 { live?.remoteDisplay(display);if realtime != nil {return reply(42)} }
         return reply(result)
       }
       guard owner == channel else { return code == 31 || code == 22 ? reply(30) : nil }
@@ -1143,7 +1200,8 @@
         }
         return reply(32)
       }
-      if code == 22, packet.count == 33, Data(packet.suffix(16)) == mode {
+      if code == 22 || code == 43, packet.count == 33, Data(packet.suffix(16)) == mode {
+        guard (code==43)==(realtime != nil) else{return reply(29)}
         lastContact = .now
         return reply(begin(id))
       }
@@ -1159,14 +1217,14 @@
       }
       guard !finalizing else { return nil }
       if code == 23 {
-        guard press?.complete(packet) == true, speech.pushPacket(Data()) else {
+        guard realtime==nil,press?.complete(packet) == true, accept(Data()) else {
           abort("语音不完整，请重说")
           return reply(29)
         }
         releasedAt = .now
         finalizing = true
       } else if code == 28 {
-        guard let audio = press?.append(packet), speech.pushPacket(audio) else {
+        guard let audio = press?.append(packet), accept(audio) else {
           abort("语音不完整，请重说")
           return reply(29)
         }

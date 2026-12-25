@@ -381,6 +381,7 @@ public class Main extends Activity {
         settingsIcon(connection,"network");
         connection.setOnClickListener(v->chooseConnection(connection));
         settingsIcon(sheet.action(content,"高级直连设置",0xff171719,()->DirectAddressSettings.show(this)),"network");
+        settingsIcon(sheet.action(content,"私有中转",0xff171719,()->PrivateRelaySettings.show(this,"")),"network");
         TextView background=sheet.action(content,"后台断开时间    "+BackgroundConnection.selected(getPreferences(0)).title,0xff171719,()->{});
         settingsIcon(background,"history");
         background.setOnClickListener(v->{
@@ -396,31 +397,36 @@ public class Main extends Activity {
             }
             picker.show();
         });
-        String[] qualities={"auto","responsive","smooth","hd","original"};
-        String[] labels={"自动","帧率优先","流畅","高清","原画"};
         TextView quality=sheet.action(content,"画质偏好",0xff171719,()->{});
         int initial=Math.max(0,Arrays.asList(qualities).indexOf(getPreferences(0).getString("remoteVideoQuality","auto")));
-        settingsIcon(quality,"monitor");quality.setText("画质偏好    "+labels[initial]);
-        quality.setOnClickListener(v->{
-            StationSheet picker=new StationSheet(this,"画质偏好");
-            LinearLayout group=picker.group();
-            String current=getPreferences(0).getString("remoteVideoQuality","auto");
-            for(int i=0;i<labels.length;i++){
-                final int index=i;
-                picker.action(group,labels[i]+(current.equals(qualities[i])?"    ✓":""),Color.BLACK,()->{
-                    picker.dismiss();
-                    if(current.equals(qualities[index]))return;
-                    getPreferences(0).edit().putString("remoteVideoQuality",qualities[index]).apply();
-                    quality.setText("画质偏好    "+labels[index]);
-                    ocean.prioritizeVideo(watching()&&"responsive".equals(qualities[index]));
-                    if(paired)start();
-                });
-            }
-            TextView hint=text("帧率优先会在查看电脑时暂停鲨鱼动画，优先保证画面跟手。原画最长边 4096 像素。实际帧率受电脑采集、网络和手机解码能力影响。",13);
-            hint.setPadding(dp(16),dp(12),dp(16),dp(16));picker.body.addView(hint);
-            picker.show();
-        });
+        settingsIcon(quality,"monitor");quality.setText("画质偏好    "+qualityLabels[initial]);
+        quality.setOnClickListener(v->showQuality(quality));
         sheet.show();
+    }
+    private static final String[] qualities={"auto","responsive","smooth","hd","original"};
+    private static final String[] qualityLabels={"自动","帧率优先","流畅","高清","原画"};
+    String activeQuality(){
+        int i=Arrays.asList(qualities).indexOf(getPreferences(0).getString("remoteVideoQuality","auto"));
+        return qualityLabels[Math.max(i,0)];
+    }
+    void showQuality(TextView quality){
+        StationSheet picker=new StationSheet(this,"画质偏好");
+        LinearLayout group=picker.group();
+        String current=getPreferences(0).getString("remoteVideoQuality","auto");
+        for(int i=0;i<qualityLabels.length;i++){
+            final int index=i;
+            picker.action(group,qualityLabels[i]+(current.equals(qualities[i])?"    ✓":""),Color.BLACK,()->{
+                picker.dismiss();
+                if(current.equals(qualities[index]))return;
+                getPreferences(0).edit().putString("remoteVideoQuality",qualities[index]).apply();
+                if(quality!=null)quality.setText("画质偏好    "+qualityLabels[index]);
+                ocean.prioritizeVideo(watching()&&"responsive".equals(qualities[index]));
+                if(paired)start();
+            });
+        }
+        TextView hint=text("帧率优先会在查看电脑时暂停鲨鱼动画，优先保证画面跟手。原画最长边 4096 像素。实际帧率受电脑采集、网络和手机解码能力影响。",13);
+        hint.setPadding(dp(16),dp(12),dp(16),dp(16));picker.body.addView(hint);
+        picker.show();
     }
     private void userPreferences(){
         StationSheet sheet=new StationSheet(this,"用户偏好");
@@ -562,6 +568,11 @@ public class Main extends Activity {
             return;
         }
         if(request==7 && result==RESULT_OK)feedback.picked(data);
+        if(request==85&&result==RESULT_OK&&data!=null){
+            String raw=data.getStringExtra("pair");
+            if(raw!=null&&raw.startsWith("sharkode-relay:"))PrivateRelaySettings.show(this,raw.substring("sharkode-relay:".length()));
+            return;
+        }
         if(request==5 && result==RESULT_OK && data!=null && data.hasExtra("pair"))connectPair(data.getStringExtra("pair"));
         if(request==4)attachments.picked(result==RESULT_OK&&data!=null?data.getData():null);
     }
@@ -622,6 +633,7 @@ public class Main extends Activity {
     public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
         super.onRequestPermissionsResult(request,permissions,results);
         if(request==11&&results.length>0&&results[0]==0)TaskAlerts.configure(this);
+        if(request==85&&results.length>0&&results[0]==0)PrivateRelaySettings.scan(this);
         if(request==9){if(results.length>0 && results[0]==0)scanPair();else note("可在绑定电脑中粘贴配对链接");}
     }
     private boolean pairing;
@@ -949,7 +961,7 @@ public class Main extends Activity {
                 fluidScroll=s.optBoolean("supportsFluidScroll",fluidScroll);frame=frameId;privacyScreen.frame();inputEnabled=s.optBoolean("inputEnabled");if(first)note("");
                 pointerPad=s.optBoolean("supportsPointerPad",pointerPad);
                 rightDrag=s.optBoolean("supportsRightDrag",rightDrag);
-                sky.observe(s.optString("hostPlatform"),s.optBoolean("remoteMicrophone"));fullscreen.updateControls();
+                sky.observe(s.optString("hostPlatform"),s.optBoolean("remoteMicrophone"),s.optBoolean("remotePilot"));fullscreen.updateControls();
                 if(restoreFullscreen&&!frame.isEmpty()){restoreFullscreen=false;if(fullscreen.available())fullscreen.request();}
                 if(sourceW>0&&sourceH>0&&(w!=sourceW||h!=sourceH)){
                     w=sourceW;h=sourceH;stage.requestLayout();

@@ -70,6 +70,10 @@ func islandRequest(ctx context.Context, sub watchRecord, kind, source, id, auth 
 		kind = "failed"
 	}
 	state := map[string]any{"watchedCount": reg.Count, "delivered": reg.Started, "sources": app, "eventKind": kind, "eventID": id, "eventSource": app}
+	if sub.islandTask != "" {
+		state["eventTask"] = sub.islandTask
+		state["eventAt"] = sub.PendingAt
+	}
 	aps := map[string]any{"event": event, "timestamp": now.Unix(), "content-state": state}
 	if event == "end" {
 		aps["dismissal-date"] = now.Unix() + 60

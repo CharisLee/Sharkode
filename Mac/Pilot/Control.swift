@@ -2158,3 +2158,87 @@ extension LiveControl {
     }
   }
 }
+
+extension LiveControl {
+  func remoteLiveTools() -> LiveTools {
+    let tools=LiveTools()
+    tools.recoverMisses=true
+    if LiveVideoOptions.full {tools.mainCapture={try await PilotMainDisplay.snapshot()}}
+    tools.foreground={ [weak self] in
+      guard let self,self.remoteStop != nil,
+            let active=NSWorkspace.shared.frontmostApplication else{return nil}
+      let pid=WindowDriver.companionOwner(active)?.pid ?? active.processIdentifier
+      guard let current=WindowRef.list().filter({$0.pid==pid}).lazy.compactMap({ref -> WindowDriver? in
+                guard let driver=try? WindowDriver(ref) else{return nil}
+                driver.realtimeBinding=true
+                return driver.valid() || driver.dialog() != nil ? driver:nil
+            }).first else{return nil}
+      self.liveWindow=current.ref.name
+      return MacSurface(driver:current,withImage:true,cursor:self.cursor,followsNewWindows:true)
+    }
+    tools.sketchAction={ [weak self] speech,raw,operation in
+      try Task.checkCancellation()
+      guard let self,self.remoteStop != nil, !Spoken.negated(speech),
+            let screen=self.captions.screen else {throw LabError("没有可用的标注屏幕或绘制已取消")}
+      let sketch=self.captions.sketch
+      let order:SketchOrder
+      if operation=="clear" {order = .clear}
+      else if operation=="undo" {order = .undo}
+      else if raw.isEmpty,let command=SketchOrder.parse(speech,visible: !sketch.marks.isEmpty) {
+        order=command
+      } else if raw.isEmpty,case .one(let id)?=sketch.removal.resolve(speech,marks:sketch.marks) {
+        order = .remove(id)
+      } else {
+        guard !raw.isEmpty else {
+          throw LiveLookupMiss(reason:"未收到绘图路径。请调用 sketch 提供完整路径，修正上一幅时 operation 用 replace。",controls:[])
+        }
+        do {
+          let mark=try SketchOrder.decode(raw)
+          if operation=="replace" {
+            return sketch.replaceLast(mark,on:screen,shared:self.captions.display != nil)
+          }
+          order = .add(mark)
+        }
+        catch {throw LiveLookupMiss(reason:"绘图格式无效，按工具格式简化路径后重试",controls:[])}
+      }
+      return sketch.apply(order,on:screen,shared:self.captions.display != nil)
+    }
+    tools.systemAction={ [weak self] raw in
+      try Task.checkCancellation()
+      let phrase=Command.trim(raw)
+      guard let self,self.remoteStop != nil,!Spoken.negated(phrase) else {throw LabError("未确认系统操作")}
+      if let order=SystemOrder.parse(phrase) {return try await self.adjust(order)}
+      let words=Spoken.clean(phrase)
+      guard words.hasPrefix("退出"),let app=Launch.resolve(Command.trim(String(words.dropFirst(2)))),
+            let process=self.manager.running(app),process.isActive,process.activationPolicy == .regular,
+            process.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+            let title=process.localizedName,Launch.key(title)==Launch.key(String(words.dropFirst(2)))
+      else {throw LabError("请明确说出音量、亮度操作，或要退出的前台应用全名")}
+      try Task.checkCancellation()
+      guard process.terminate() else {throw LabError("应用未接受退出请求")}
+      for _ in 0..<12 {
+        try await Task.sleep(for:.milliseconds(100))
+        if process.isTerminated {return "应用已退出"}
+      }
+      return "已请求退出，应用仍在运行，请查看是否有保存提示，勿重复退出"
+    }
+    refresh()
+    if let front,let current=try? WindowDriver(front) {
+      current.realtimeBinding=true
+      tools.surface=MacSurface(driver:current,withImage:true,cursor:cursor,followsNewWindows:true)
+    }
+    tools.open={ [weak self] title in
+      try Task.checkCancellation()
+      guard let self,self.remoteStop != nil,let app=Launch.resolve(title),app.path != nil else {
+        throw LabError("找不到唯一匹配的应用")
+      }
+      try await self.open(app)
+      try Task.checkCancellation()
+      let driver=try await self.taskDriver(app)
+      driver.realtimeBinding=true
+      try Task.checkCancellation()
+      return try await self.liveSurface(driver)
+    }
+    return tools
+  }
+}

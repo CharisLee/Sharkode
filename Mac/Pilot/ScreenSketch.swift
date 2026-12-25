@@ -180,7 +180,7 @@ enum SketchOrder {
     let invalid = LabError("绘图路径无效，原标注已保留")
     guard raw.utf8.count <= 36000,
       let d = try? JSONDecoder().decode(Drawing.self, from: Data(PilotJSON.unfence(raw).utf8)),
-      (10...80).contains(d.size), (d.size...200 - d.size).contains(2 * d.x),
+      (0...100).contains(d.x),(0...100).contains(d.y),(10...80).contains(d.size), (d.size...200 - d.size).contains(2 * d.x),
       (d.size...200 - d.size).contains(2 * d.y), (1...72).contains(d.paths.count),
       d.paths.reduce(0, { $0 + ($1.points?.count ?? 1) }) <= 600
     else { throw invalid }
@@ -374,6 +374,12 @@ private struct SketchStroke: View {
     view.sizingOptions = []
     panel.contentView = view
     panel.orderFrontRegardless()
+  }
+  func replaceLast(_ mark:SketchOrder.Mark,on screen:NSScreen,shared:Bool) -> String {
+    guard !marks.isEmpty else{return apply(.add(mark),on:screen,shared:shared)}
+    marks[marks.count-1]=mark
+    place(on:screen,shared:shared,animate:mark.id)
+    return "已更新上一幅涂鸦，共 \(mark.lines.count) 条路径"
   }
   func apply(_ command: SketchOrder, on screen: NSScreen, shared: Bool) -> String {
     switch command {

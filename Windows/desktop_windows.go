@@ -138,9 +138,13 @@ var enumerate = syscall.NewCallback(func(hwnd, param uintptr) uintptr {
 	if path != "" {
 		base := filepath.Base(path)
 		name = strings.TrimSuffix(base, filepath.Ext(base))
-		if _, ok := list.icons[path]; !ok {
+		if _, ok := list.icons[path]; list.icons != nil && !ok {
 			list.icons[path] = executableIcon(path)
 		}
+	}
+	if list.icons == nil {
+		list.entries = append(list.entries, windowTarget{ID: id, App: name, Title: w.title, Minimized: w.minimized})
+		return 1
 	}
 	title := strings.TrimSpace(w.title)
 	watch := ""

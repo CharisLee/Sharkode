@@ -676,6 +676,10 @@ private enum CanvasNames {
 }
 
 @MainActor final class AgentHost {
+  private let claudeExecutable: () -> String?
+  init(claudeExecutable: (() -> String?)? = nil) {
+    self.claudeExecutable = claudeExecutable ?? { AgentHost.tool("claude") }
+  }
   private var creating = Set<UUID>()
   private var created = [UUID:String]()
   private var creationOrder = [UUID]()
@@ -742,6 +746,8 @@ private enum CanvasNames {
     var gravity: GravityDesktop?
     var privateDraft = false
     var started = false
+    var dshVersion: String?
+    var dshChecking = false
     var modified: Date?
     var start: UInt64 = 0, end: UInt64 = 0
     var loading = false
@@ -749,7 +755,21 @@ private enum CanvasNames {
     var questions = [(ChatQuestion, Any, String, Object)]()
     var problem: String?
     init(_ info: ChatThread) { self.info = info }
+    private var listeners = [UUID:AsyncStream<Void>.Continuation]()
+    func waitForEvent() async {
+      guard listeners.count < 8 else { return }
+      let key = UUID()
+      let (stream, sink) = AsyncStream<Void>.makeStream()
+      listeners[key] = sink
+      let timeout = Task {
+        try? await Task.sleep(for: .milliseconds(650))
+        sink.finish()
+      }
+      defer { timeout.cancel(); listeners[key] = nil }
+      for await _ in stream { break }
+    }
     func update(_ phase: String? = nil) {
+      for sink in listeners.values { sink.finish() }
       if let phase { info.phase = phase }
       revision = UUID().uuidString
     }
@@ -796,10 +816,13 @@ private enum CanvasNames {
   private var selected = Set<String>()
   private var excluded = [String]()
   private var discoverAll = false
+  private var shareGravity = false
   private var available = [String]()
   private var detected = [String]()
   private var scanning = false
   private var receipts = [UUID: String]()
+  private var submissions = [UUID:(thread:String,digest:Data)]()
+  private var sendingIDs = Set<UUID>()
   private var order = [UUID]()
   private var notices = [String: [[String: String]]]()
   private var subscriptions = Set<String>()
@@ -811,6 +834,7 @@ private enum CanvasNames {
   }
   func reset() {
     for r in rooms.values {
+      r.update()
       r.turnPipe?.ended = nil
       r.turnPipe?.close()
       r.turnPipe = nil
@@ -820,7 +844,9 @@ private enum CanvasNames {
     }
     for client in clients.values {
       client.ended = nil
-      client.close()
+      if client.acp && !rooms.values.contains(where: { $0.acpPipe === client && !$0.turn.isEmpty }) {
+        client.finishWriting()
+      } else { client.close() }
     }
     clients.removeAll()
     paths.removeAll()
@@ -836,6 +862,7 @@ private enum CanvasNames {
     created.removeAll()
     creationOrder.removeAll()
     desktopService = nil
+    submissions.removeAll()
     receipts.removeAll()
     order.removeAll()
     root = ""
@@ -1024,6 +1051,7 @@ private enum CanvasNames {
     }
     switch event {
     case .turnStarted(_, let turn):
+      r.questions.removeAll { $0.2 != turn.id }
       r.turn = turn.id
       r.problem = nil
       r.info.updated = Int(Date().timeIntervalSince1970)
@@ -1069,7 +1097,7 @@ private enum CanvasNames {
         r.update()
         return
       }
-      r.questions.append((prompt.card,id,"",prompt.context))
+      r.questions.append((prompt.card,id,turnID.isEmpty ? r.turn : turnID,prompt.context))
       notify(r,prompt.card.input ? "input_required" : "approval")
     default: break
     }
@@ -1183,38 +1211,65 @@ private enum CanvasNames {
     r.update()
   }
   private func questionsPage(_ r: Room, _ q: ChatCall) async throws -> ChatPage {
+    let needle = (q.searchText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard needle.utf8.count <= 512 else { throw LinkError("搜索词过长。") }
+    var result = ChatPage()
+    result.cursor = needle.isEmpty ? "questions" : "matches"
+    var before = q.before
+    var loadedBatches = 0
+    var budget = 16000
     while true {
       let end: Int
-      if let before = q.before {
+      if let before {
         guard let i = r.lines.firstIndex(where: { $0.id == before }) else {
-          throw LinkError("提问记录有变化，请重新打开时间线。")
+          throw LinkError("消息有变化，请重新打开时间线。")
         }
         end = i
       } else { end = r.lines.count }
-      let rows = Array(r.lines[..<end].reversed().lazy.filter { $0.role == "user" }.prefix(41))
-      if rows.count < 41 && r.start > 0 {
-        let previous = r.start
+      for var row in r.lines[..<end].reversed() {
         try Task.checkCancellation()
-        try await history(r, older: true)
-        guard r.start < previous else { throw LinkError("历史记录读取中，请重试。") }
-        continue
+        if needle.isEmpty {
+          guard row.role == "user" else { continue }
+          row.text = String(row.text.prefix(80))
+        } else {
+          guard row.role == "user" || row.role == "assistant",
+            let hit = row.text.range(of: needle, options: [.caseInsensitive, .literal]) else { continue }
+          let start = row.text.index(hit.lowerBound, offsetBy: -30, limitedBy: row.text.startIndex) ?? row.text.startIndex
+          let stop = row.text.index(hit.upperBound, offsetBy: 60, limitedBy: row.text.endIndex) ?? row.text.endIndex
+          row.text = (start == row.text.startIndex ? "" : "…") + String(row.text[start..<stop]) + (stop == row.text.endIndex ? "" : "…")
+        }
+        if row.text.utf8.count > 2048 { row.text = String(decoding: row.text.utf8.prefix(2048), as: UTF8.self) }
+        if result.lines.count >= 40 || budget < row.text.utf8.count {
+          result.more = true
+          return result
+        }
+        budget -= row.text.utf8.count
+        result.lines.append(row)
       }
-      var result = ChatPage()
-      result.lines = rows.prefix(40).map { row in
-        var line = row
-        line.text = String(row.text.prefix(80))
-        return line
+      guard r.start > 0 else { return result }
+      before = r.lines.first?.id
+      // A rare term must not force a multi-gigabyte transcript into memory in one RPC.
+      if !needle.isEmpty, loadedBatches >= 2, let before, before != q.before {
+        result.searchBefore = before
+        result.more = true
+        return result
       }
-      result.more = rows.count > 40
-      result.cursor = "questions"
-      return result
+      loadedBatches += 1
+      let previous = r.start
+      try Task.checkCancellation()
+      try await history(r, older: true)
+      guard r.start < previous else { throw LinkError("历史记录读取中，请重试。") }
     }
   }
   private func page(_ r: Room, _ q: ChatCall) -> ChatPage {
+    r.info.canSearch = r.info.liveID == nil && (r.info.access == nil || r.lines.contains { $0.role == "user" })
     r.info.turn = r.turn.isEmpty ? (r.info.phase=="running" ? r.verifiedTurn : nil) : r.turn
     var out = ChatPage(
       thread: r.info, question: r.questions.first?.0, revision: r.revision, note: r.problem)
     if !r.queuedIDs.isEmpty { out.waitingForDesktop = true }
+    if r.info.phase == "running", !r.turn.isEmpty, r.questions.isEmpty, q.before == nil {
+      out.eventCursor = r.revision
+    }
     guard q.revision != r.revision || q.before != nil else { return out }
     if r.acpPipe != nil, q.before == nil, q.revision == nil || r.turn.isEmpty {
       out.models = r.options
@@ -1234,8 +1289,11 @@ private enum CanvasNames {
       }
       if line.text.utf8.count > budget && !out.lines.isEmpty { break }
       if line.text.utf8.count > budget {
-        line.text = String(decoding: line.text.utf8.prefix(budget), as: UTF8.self)
-        if line.text.last == "�" { line.text.removeLast() }
+        var prefix = line.text.utf8.prefix(budget)
+        while String(bytes: prefix, encoding: .utf8) == nil { prefix = prefix.dropLast() }
+        line.text = String(decoding: prefix, as: UTF8.self)
+        out.partialLine = true
+        out.eventCursor = nil
         out.revision = nil
       }
       budget -= line.text.utf8.count
@@ -1456,8 +1514,8 @@ private enum CanvasNames {
   }
 
   func perform(
-    _ request: ChatCall, folder: String, auto: Bool = false, manual: [String] = [], hidden: [String] = [],
-    adapters: [String] = [], imports: [String] = [], files: [URL] = [], deliver: CanvasDesktopSend? = nil
+    _ request: ChatCall, folder: String, auto: Bool = false, gravityHistory: Bool = false, manual: [String] = [], hidden: [String] = [],
+    adapters: [String] = [], imports: [String] = [], files: [URL] = [], claudeWindow: (@MainActor (String) -> Bool)? = nil, deliver: CanvasDesktopSend? = nil
   ) async throws -> ChatPage {
     let q = request
     guard auto || !folder.isEmpty || !manual.isEmpty || !imports.isEmpty || !adapters.isEmpty else {
@@ -1465,16 +1523,43 @@ private enum CanvasNames {
     }
     let base =
       auto || folder.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : folder
-    if root != base || discoverAll != auto || excluded != hidden
+    if root != base || discoverAll != auto || shareGravity != gravityHistory || excluded != hidden
       || selected != Set(manual + (folder.isEmpty ? [] : [folder]))
     {
       reset()
       root = base
     }
+    shareGravity = gravityHistory
     discoverAll = auto
     selected = Set(manual + (folder.isEmpty ? [] : [folder]))
     excluded = hidden
-    if q.op == .receipt { return ChatPage(receipt: receipts[q.id] ?? "unknown") }
+    if q.op == .receipt {
+      guard submissions[q.id]?.thread == q.thread else { return ChatPage(receipt:"unknown") }
+      return ChatPage(receipt: receipts[q.id] ?? (sendingIDs.contains(q.id) ? "pending" : "unknown"))
+    }
+    if q.op == .send {
+      var identity = q
+      identity.session = nil
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys]
+      let digest = Data(SHA256.hash(data:try encoder.encode(identity)))
+      if let previous = submissions[q.id], previous.digest != digest {
+        throw LinkError("发送标识已用于其他消息，请重新发送。")
+      }
+      if sendingIDs.contains(q.id) { return ChatPage(receipt:"pending") }
+      if let receipt = receipts[q.id] { return ChatPage(receipt:receipt) }
+      if submissions.count >= 500 {
+        submissions = submissions.filter { receipts[$0.key] != nil || sendingIDs.contains($0.key) }
+      }
+      submissions[q.id] = (q.thread,digest)
+      sendingIDs.insert(q.id)
+    }
+    defer {
+      if q.op == .send {
+        sendingIDs.remove(q.id)
+        if receipts[q.id] == nil { submissions.removeValue(forKey:q.id) }
+      }
+    }
     if q.op == .list {
       return try await list(q, adapters: adapters, imports: imports)
     }
@@ -1490,6 +1575,29 @@ private enum CanvasNames {
         notices[handle] = nil
       }
       return ChatPage()
+    }
+    // The cursor belongs to this room only. Wait before constructing a fresh page,
+    // never retaining a response across a scope change.
+    if q.op == .read, q.chatOptions == nil, q.before == nil, q.timeline != true,
+       let room = rooms[q.thread], room.info.phase == "running", !room.turn.isEmpty,
+       room.questions.isEmpty, q.revision == room.revision, q.eventCursor == room.revision {
+      await room.waitForEvent()
+      try Task.checkCancellation()
+      guard rooms[q.thread] === room else { throw LinkError("会话已变化，请刷新列表。") }
+    }
+    if q.op == .read, q.chatOptions == nil, let room = rooms[q.thread],
+       room.info.agentName == "Claude Code", !room.path.isEmpty, !room.busy {
+      room.info.desktopTextOnly = nil
+      if !allowed(room.cwd) || !isProject(room.cwd) {
+        room.info.access = "项目目录不可用 · 只读"
+      } else if claudeExecutable() != nil {
+        room.info.access = nil
+      } else if deliver != nil, claudeWindow?(room.nativeID) == true {
+        room.info.access = nil
+        room.info.desktopTextOnly = true
+      } else {
+        room.info.access = "未检测到 Claude Code 命令行 · 只读"
+      }
     }
     // Reserve before the first suspension. Separate rooms retain independent writers.
     if q.op == .send {
@@ -1756,7 +1864,7 @@ private enum CanvasNames {
       guard let channel = r.turnPipe, !r.turn.isEmpty, q.prompt == r.turn else { throw LinkError("本轮已结束。") }
       try await channel.call("turn/interrupt", ["threadId": q.thread, "turnId": r.turn])
     case .answer:
-      guard let channel = r.turnPipe, let (question,id,_,context) = r.questions.first else { throw LinkError("这项确认已失效。") }
+      guard let channel = r.turnPipe, let (question,id,origin,context) = r.questions.first, origin == r.turn else { throw LinkError("这项确认已失效。") }
       let answer = try AgentPrompt(card:question,context:context).response(q)
       try channel.write(["id": id, "result": answer])
       r.questions.removeFirst()
@@ -1973,7 +2081,136 @@ private struct LocalRecord: Sendable {
     }
     return result
   }
-  static func scan(all: Bool, imports: [String]) -> [LocalRecord] {
+  private static let publicSecrets = try? NSRegularExpression(pattern:#"(?i)\b(?:(?:bearer|basic)\s+\S+|(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret)["']?\s*[:=]\s*["']?[^\s"',;]+|(?:sk-|gh[pousr]_|github_pat_|AKIA|AIza|glpat-|xox[baprs]-)[\w-]{8,}|[A-Za-z0-9+/]{40,}={0,2}|[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@)"#)
+  // Read only the session that ACP just resumed in an authorized workspace.
+  static func dshHistory(_ id:String, cwd:String, unchanged:String?) -> (String,[ChatLine])? {
+    guard UUID(uuidString:id) != nil,let secrets = publicSecrets else {return nil}
+    let fm = FileManager.default
+    let base = ProcessInfo.processInfo.environment["DSH_HOME"] ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".dsh").path
+    guard base.hasPrefix("/") else {return nil}
+    let root = URL(fileURLWithPath:base).appendingPathComponent("sessions").resolvingSymlinksInPath()
+    let entries: [URL]
+    if let bucket = unchanged?.split(separator:"/").first,
+       fm.fileExists(atPath: root.appendingPathComponent(String(bucket)).appendingPathComponent(id).path) {
+      entries = [root.appendingPathComponent(String(bucket))]
+    } else {
+      guard let folders = try? fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil) else {return nil}
+      entries = Array(folders.prefix(512))
+    }
+    for entry in entries where fm.fileExists(atPath:entry.appendingPathComponent(id).path) {
+      for suffix in [".zstd",""] {
+        let url = entry.appendingPathComponent(id).appendingPathComponent("session.v4.jsonl"+suffix)
+        guard let v = try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey,.contentModificationDateKey,.fileResourceIdentifierKey]),v.isRegularFile==true,
+          (v.fileSize ?? Int.max) <= 16<<20,url.resolvingSymlinksInPath().path==root.appendingPathComponent(entry.lastPathComponent).appendingPathComponent(id).appendingPathComponent(url.lastPathComponent).path,
+          let date=v.contentModificationDate else {continue}
+        let version="\(entry.lastPathComponent)/\(suffix)/\(v.fileSize ?? 0)/\(date.timeIntervalSince1970)/\(String(describing:v.fileResourceIdentifier))"
+        guard unchanged != version else { return nil }
+        guard let file = try? FileHandle(forReadingFrom:url) else {continue}
+        defer {try? file.close()}
+        let process = Process(), pipe = Pipe()
+        var input = file
+        if !suffix.isEmpty {
+          guard let zstd = ["/opt/homebrew/bin/zstd","/usr/local/bin/zstd","/usr/bin/zstd"].first(where:fm.isExecutableFile) else {return nil}
+          process.executableURL=URL(fileURLWithPath:zstd)
+          process.arguments=["-dc","--memory=32MB"]
+          process.standardInput=file;process.standardOutput=pipe;process.standardError=FileHandle.nullDevice
+          process.environment=["PATH":"/usr/bin:/bin"]
+          do {try process.run()} catch {return nil}
+          input=pipe.fileHandleForReading
+        }
+        defer {if process.isRunning {process.terminate()}}
+        var data=Data()
+        while let part=try? input.read(upToCount:65536), !part.isEmpty {
+          data.append(part)
+          if data.count>32<<20 {return nil}
+        }
+        if !suffix.isEmpty {process.waitUntilExit();guard process.terminationStatus==0 else{return nil}}
+        let records=data.split(separator:10)
+        guard let first=records.first,let header=try? JSONSerialization.jsonObject(with:first) as? Object,
+          header.str("type")=="session", header["version"] as? Int==4, header.str("id")==id,header.str("cwd")==cwd else {return nil}
+        var result=[ChatLine](), bytes=0, ids=Set<Int>()
+        for raw in records.dropFirst().reversed() {
+          guard raw.count<=4<<20,let event=try? JSONSerialization.jsonObject(with:raw) as? Object,
+            event.str("surfaceOp")=="append",let seq=event["seq"] as? Int else {continue}
+          let user=event.str("type")=="user/message"
+          guard user || event.str("type")=="assistant/message" else {continue}
+          let obj=user ? event.obj("data") : event.obj("data").obj("message")
+          guard obj.obj("source").str("kind") == (user ? "user":"model"),obj.str("role") == (user ? "user":"assistant") else {continue}
+          let text=obj.rows("content").filter{$0.str("type")=="text"}.map{$0.str("text")}.joined(separator:"\n")
+          if text.isEmpty {continue}
+          guard ids.insert(seq).inserted else {return nil}
+          bytes+=text.utf8.count
+          if bytes>4<<20 || result.count>=200 {break}
+          let safe=secrets.stringByReplacingMatches(in:text,range:NSRange(text.startIndex...,in:text),withTemplate:"[REDACTED]")
+          result.append(ChatLine(id:"dsh-\(seq)",role:obj.str("role"),text:safe))
+        }
+        return (version,Array(result.reversed()))
+      }
+    }
+    return nil
+  }
+  // Only expose public conversation turns. Never forward tool events or hidden context.
+  static func gravity(_ url: URL) -> [ChatLine] {
+    guard url.resolvingSymlinksInPath().path == url.standardizedFileURL.path,
+      (try? url.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile) == true,
+      let file = try? FileHandle(forReadingFrom:url) else { return [] }
+    defer { try? file.close() }
+    guard let end = try? file.seekToEnd() else { return [] }
+    let limit: UInt64 = 4 * 1024 * 1024
+    let start = end > limit ? end - limit : 0
+    guard (try? file.seek(toOffset:start)) != nil, let data = try? file.read(upToCount:Int(limit)) else { return [] }
+    var rows = [ChatLine](), seen = Set<String>()
+    let secrets = publicSecrets
+    guard let secrets else { return [] }
+    var upper = data.endIndex
+    while upper > data.startIndex && rows.count < 200 {
+      let newline = data[..<upper].lastIndex(of:10)
+      if newline == nil && start > 0 { break }
+      let lower = newline.map { $0 + 1 } ?? data.startIndex
+      let line = data[lower..<upper]
+      upper = newline ?? data.startIndex
+      guard !line.isEmpty, line.count <= 1048576,
+        let event = try? JSONSerialization.jsonObject(with:line) as? Object else { continue }
+      var text = event.str("content")
+      let role:String
+      switch event.str("type") {
+      case "USER_INPUT":
+        role = "user"
+        if let range = text.range(of:"<USER_REQUEST>"), let close = text[range.upperBound...].range(of:"</USER_REQUEST>") {
+          text = String(text[range.upperBound..<close.lowerBound])
+        } else if text.contains("<") { continue }
+        text = text.replacingOccurrences(of:"(?s)<system-reminder>.*?</system-reminder>",with:"",options:.regularExpression)
+      case "PLANNER_RESPONSE": role = "assistant"
+      default: continue
+      }
+      guard !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { continue }
+      let step = (event["step_index"] as? NSNumber)?.stringValue ?? "byte-\(start + UInt64(lower))"
+      let id = "ag-\(step)-\(role)"
+      guard seen.insert(id).inserted else { continue }
+      text = secrets.stringByReplacingMatches(in:text,range:NSRange(text.startIndex...,in:text),withTemplate:"[REDACTED]")
+      rows.append(ChatLine(id:id,role:role,text:text))
+    }
+    return rows.reversed()
+  }
+
+  static func gravityFiles(home:URL) -> [String:URL] {
+    var files = [String:URL]()
+    for source in ["antigravity","antigravity-cli"] {
+      let brain = home.appendingPathComponent(".gemini/\(source)/brain")
+      guard brain.resolvingSymlinksInPath().path == brain.standardizedFileURL.path,
+            let dirs = try? FileManager.default.contentsOfDirectory(at:brain,includingPropertiesForKeys:nil) else { continue }
+      for dir in dirs.prefix(500) {
+        let id = dir.lastPathComponent
+        guard UUID(uuidString:id) != nil, files[id] == nil else { continue }
+        let url = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+        guard url.resolvingSymlinksInPath().path == url.standardizedFileURL.path,
+              (try? url.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile) == true else { continue }
+        files[id] = url
+      }
+    }
+    return files
+  }
+  static func scan(all: Bool, imports: [String], history:Bool = false, unscoped:Bool = false) -> [LocalRecord] {
     let fm = FileManager.default
     let home = fm.homeDirectoryForCurrentUser
     var result = [LocalRecord]()
@@ -2000,10 +2237,22 @@ private struct LocalRecord: Sendable {
     }
     guard all else { return result }
     result += editors(home.appendingPathComponent("Library/Application Support"))
+    var logs = history ? gravityFiles(home:home) : [:]
+    func includeRemaining() -> [LocalRecord] {
+      if unscoped {
+        // An unindexed desktop log may belong to a deleted or nested conversation.
+        for (id,url) in logs where url.pathComponents.contains("antigravity-cli") {
+          let date = try? url.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate
+          result.append(LocalRecord(source:"Antigravity",id:id,cwd:"",path:url.path,title:"Antigravity · "+String(id.prefix(8)),preview:"本地历史 · 只读",updated:Int(date?.timeIntervalSince1970 ?? 0)))
+        }
+      }
+      return result
+    }
     let dbURL = home.appendingPathComponent(".gemini/antigravity/conversation_summaries.db")
     var db: OpaquePointer?
     defer { sqlite3_close(db) }
-    guard fm.fileExists(atPath: dbURL.path),
+    guard fm.fileExists(atPath: dbURL.path) else { return includeRemaining() }
+    guard dbURL.resolvingSymlinksInPath().path == dbURL.standardizedFileURL.path,
       sqlite3_open_v2(
         dbURL.absoluteString + "?immutable=1", &db, SQLITE_OPEN_URI | SQLITE_OPEN_READONLY, nil)
         == SQLITE_OK
@@ -2013,22 +2262,24 @@ private struct LocalRecord: Sendable {
     guard
       sqlite3_prepare_v2(
         db,
-        "SELECT conversation_id,title,preview,strftime('%s',last_modified_time),workspace_uris FROM conversation_summaries WHERE nesting_depth=0 AND killed=0",
+        "SELECT conversation_id,title,preview,strftime('%s',last_modified_time),workspace_uris,nesting_depth,killed FROM conversation_summaries",
         -1, &stmt, nil) == SQLITE_OK
     else { return result }
     func field(_ n: Int32) -> String {
       sqlite3_column_text(stmt, n).map { String(cString: $0) } ?? ""
     }
     while sqlite3_step(stmt) == SQLITE_ROW {
+      let log = logs.removeValue(forKey:field(0))
+      guard field(5) == "0", field(6) == "0" else { continue }
       let uri = field(4)
       let path = uri.hasPrefix("file://") ? URL(string: uri)?.path ?? "" : ""
       result.append(
         LocalRecord(
-          source: "Antigravity", id: field(0), cwd: path, path: "",
+          source: "Antigravity", id: field(0), cwd: path, path: log?.path ?? "",
           title: String(field(1).prefix(54)), preview: String(field(2).prefix(100)),
           updated: Int(field(3)) ?? 0))
     }
-    return result
+    return sqlite3_errcode(db) == SQLITE_DONE || sqlite3_errcode(db) == SQLITE_OK ? includeRemaining() : result
   }
 }
 extension AgentHost {
@@ -2068,7 +2319,38 @@ extension AgentHost {
     ] + nodeBins
   }
   fileprivate static func tool(_ key: String) -> String? {
-    dirs.map { $0 + "/" + key }.first(where: FileManager.default.isExecutableFile)
+    tools(key).first
+  }
+  private static func tools(_ key:String) -> [String] {
+    var paths = dirs.map { $0 + "/" + key }
+    if key == "dsh" || key == "dsh-acp" {
+      let home = FileManager.default.homeDirectoryForCurrentUser.path
+      if key == "dsh" {
+        for base in ["/Applications",home + "/Applications"] {
+          for app in ["DeepSeek Harness","DeepSeek-Harness","DeepSeek"] {
+            paths.append(base + "/" + app + ".app/Contents/Resources/runtime/cli/bin/dsh")
+          }
+        }
+      }
+      for bin in ["/opt/local/bin", home + "/.npm/bin", home + "/.yarn/bin",home + "/.asdf/shims",home + "/.local/share/mise/shims"] {
+        paths.append(bin + "/" + key)
+      }
+    }
+    if key == "claude" {
+      let home = FileManager.default.homeDirectoryForCurrentUser.path
+      paths += [home + "/.claude/local/claude", home + "/.npm/bin/claude",
+                home + "/.asdf/shims/claude", home + "/.local/share/mise/shims/claude",
+                home + "/.yarn/bin/claude", "/opt/local/bin/claude"]
+      for dir in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator:":") where dir.hasPrefix("/") {
+        paths.append(String(dir) + "/claude")
+      }
+    }
+    var seen = Set<String>()
+    return paths.filter { path in
+      var directory: ObjCBool = false
+      return FileManager.default.fileExists(atPath:path,isDirectory:&directory) && !directory.boolValue && FileManager.default.isExecutableFile(atPath:path)
+        && seen.insert(URL(fileURLWithPath:path).resolvingSymlinksInPath().path).inserted
+    }
   }
   fileprivate func list(_ q: ChatCall, adapters: [String], imports: [String]) async throws
     -> ChatPage
@@ -2093,7 +2375,8 @@ extension AgentHost {
       paths = [:]
       for dir in selected { _ = workspace(dir) }
       let all = discoverAll
-      let files = Task.detached(priority: .utility) { LocalRecord.scan(all: all, imports: imports) }
+      let history = shareGravity && all, unscoped = excluded.isEmpty
+      let files = Task.detached(priority: .utility) { LocalRecord.scan(all: all, imports: imports,history:history,unscoped:unscoped) }
       do {
         let channel = try await start(root)
         available.append("Codex")
@@ -2135,7 +2418,7 @@ extension AgentHost {
       } catch { detected.append("Codex · " + String(error.localizedDescription.prefix(80))) }
       let records = await files.value
       guard scanID == token else { throw CancellationError() }
-      if Self.tool("claude") != nil { available.append("Claude Code") }
+      if claudeExecutable() != nil { available.append("Claude Code") }
       for record in records {
         guard
           record.source == "导入记录"
@@ -2154,13 +2437,20 @@ extension AgentHost {
           r.info.title = record.title.isEmpty ? record.source : record.title
         }
         stamp(r, record.cwd)
+        if record.source == "Antigravity", r.path != record.path {
+          r.lines.removeAll()
+          r.modified = nil
+          r.loaded = false
+          r.problem = nil
+        }
         r.path = record.path
         r.nativeID = record.id
         r.started = true
-        let enabled =
-          record.source == "Claude Code" && available.contains(record.source)
-          && isProject(record.cwd)
-        r.info.access = enabled ? nil : (record.source == "Antigravity" ? "仅摘要" : "只读")
+        if record.source == "Claude Code" {
+          r.info.desktopTextOnly = nil
+          r.info.access = !isProject(record.cwd) ? "项目目录不可用 · 只读" :
+            (available.contains(record.source) ? nil : "未检测到 Claude Code 命令行 · 只读")
+        } else { r.info.access = record.source == "Antigravity" && record.path.isEmpty ? "仅摘要" : "只读" }
         rooms[id] = r
         ids.insert(id)
       }
@@ -2186,17 +2476,19 @@ extension AgentHost {
         if available.contains("DeepSeek Harness") {
           detected.remove(at: i)
         } else if Self.tool("dsh") == nil && Self.tool("dsh-acp") == nil {
-          detected[i] = "DeepSeek Harness · 请在 Mac 应用菜单中选择 Manage dsh Command… 安装 dsh，再刷新"
+          detected[i] = "DeepSeek Harness · 未找到 dsh。请在 DeepSeek Harness 菜单选择 Manage dsh Command… 安装命令，或在 Mac 端手动接入 dsh"
         }
       }
       guard scanID == token else { throw CancellationError() }
       desktopService = all && excluded.isEmpty ? GravityDesktop.discover() : nil
       if desktopService != nil { available.append(Self.independent) }
       if let i = detected.firstIndex(where: { $0.hasPrefix("Antigravity ·") }) {
-        if available.contains("Antigravity ACP") {
+        if history && records.contains(where: { $0.source == "Antigravity" && !$0.path.isEmpty && ids.contains("Antigravity/" + $0.id) }) {
+          detected[i] = "Antigravity · 本地记录只读，缺少正文时仅显示摘要"
+        } else if available.contains("Antigravity ACP") {
           detected[i] = "Antigravity · 已接入 CLI，未匹配的桌面记录仅显示摘要"
         } else if !detected.contains(where: { $0.hasPrefix("Antigravity ACP ·") }) {
-          detected[i] = "Antigravity · 桌面记录仅摘要，安装并登录 agy 后可接入 CLI"
+          detected[i] = "Antigravity · 在 Mac「连接与隐私」开启本地正文共享，或安装并登录 agy 接入 CLI"
         }
       }
       guard scanID == token else { throw CancellationError() }
@@ -2262,6 +2554,7 @@ extension AgentHost {
     ]
     var programs = [(String,String,[String])]()
     var names = Set<String>()
+    var tried = Set<String>()
     for path in manual {
       let command = URL(fileURLWithPath:path).lastPathComponent
       // The macOS file chooser resolves npm symlinks to their JavaScript entry points.
@@ -2271,17 +2564,23 @@ extension AgentHost {
         return URL(fileURLWithPath:installed).resolvingSymlinksInPath().path == path
       }
       let name = entry?.0 ?? "ACP · " + command
-      if names.insert(name).inserted { programs.append((name,path,entry?.2 ?? [])) }
+      names.insert(name)
+      let identity = name + "/" + URL(fileURLWithPath:path).resolvingSymlinksInPath().path
+      if tried.insert(identity).inserted { programs.append((name,path,entry?.2 ?? [])) }
     }
     if discoverAll {
+      // Manual adapters take precedence. Fall back only before a successful handshake.
       for (name, command, args) in known where !names.contains(name) {
-        if let path = Self.tool(command) {
-          names.insert(name)
-          programs.append((name,path,args))
+        for path in Self.tools(command).prefix(2) {
+          let identity = name + "/" + URL(fileURLWithPath:path).resolvingSymlinksInPath().path
+          if tried.insert(identity).inserted { programs.append((name,path,args)) }
         }
       }
     }
-    for (name, path, args) in programs {
+    var completed = Set<String>()
+    for (index, spec) in programs.enumerated() {
+      let (name,path,args) = spec
+      guard !completed.contains(name) else { continue }
       guard scanID == token else { throw CancellationError() }
       let client = clients[name] ?? AgentPipe()
       do {
@@ -2312,7 +2611,7 @@ extension AgentHost {
             [
               "protocolVersion": 1, "clientCapabilities": Object(),
               "clientInfo": ["name": "Sharkode", "version": "1"],
-            ], timeout: 4)
+            ], timeout: name == "DeepSeek Harness" ? 8 : 4)
           let caps = initData.obj("agentCapabilities")
           let sessions = caps.obj("sessionCapabilities")
           let load = caps["loadSession"] as? Bool == true || sessions["load"] is Object
@@ -2324,6 +2623,7 @@ extension AgentHost {
           }
         }
         guard clients[name] === client else { throw LinkError("工具已离线。") }
+        completed.insert(name)
         available.append(name)
         var params: Object = [:]
         var seen = Set<String>()
@@ -2370,12 +2670,17 @@ extension AgentHost {
           params["cursor"] = cursor
         } while true
       } catch is AgentLoginRequired {
+        guard scanID == token else { throw CancellationError() }
+        completed.insert(name)
         available.removeAll { $0 == name }
         client.close()
         detected.append(name + (name == "Antigravity ACP" ? " · 请在 Mac 终端运行 agy 登录后刷新" : " · 请在 Mac 登录命令行客户端后刷新"))
       } catch {
         guard scanID == token else { throw CancellationError() }
-        if !available.contains(name) { client.close() }
+        if !completed.contains(name) {
+          client.close()
+          if programs.dropFirst(index+1).contains(where: { $0.0 == name }) { continue }
+        }
         detected.append(name + (available.contains(name) ? " · 无法列出历史，可尝试新建" : " · 启动失败"))
       }
     }
@@ -2433,6 +2738,50 @@ extension AgentHost {
     default: break
     }
   }
+  // Only append desktop turns after a verified overlap. In-flight phone messages
+  // have local IDs until the CLI persists them. Never guess between repeated pairs.
+  private func refreshDSH(_ r: Room, client: AgentPipe, folder: String) async throws {
+    guard r.turn.isEmpty, !r.busy, !r.dshChecking, allowed(folder), isProject(folder) else { return }
+    r.dshChecking = true
+    defer { r.dshChecking = false }
+    let native = r.nativeID, version = r.dshVersion, revision = r.revision
+    let snapshot = await Task.detached(priority: .utility) {
+      LocalRecord.dshHistory(native, cwd: folder, unchanged: version)
+    }.value
+    guard rooms[r.info.id] === r, r.acpPipe === client, clients["DeepSeek Harness"] === client,
+          allowed(folder), isProject(folder), !Task.isCancelled else { throw CancellationError() }
+    guard let (stamp, disk) = snapshot, revision == r.revision, r.turn.isEmpty, !r.busy else { return }
+    r.dshVersion = stamp
+    let visible = r.lines.filter { $0.role == "user" || $0.role == "assistant" }
+    var start = 0
+    if let last = visible.last {
+      if last.id.hasPrefix("dsh-") {
+        guard let i = disk.firstIndex(where: { $0.id == last.id && $0.text == last.text && $0.role == last.role }) else { return }
+        start = i + 1
+      } else {
+        guard visible.count >= 2, last.role == "assistant", visible[visible.count-2].role == "user" else { return }
+        let matches = disk.indices.filter { i in
+          i > 0 && disk[i].role == "assistant" && disk[i].text == last.text &&
+          disk[i-1].role == "user" && disk[i-1].text == visible[visible.count-2].text
+        }
+        guard matches.count == 1 else { return }
+        start = matches[0] + 1
+      }
+    }
+    let additions = disk.dropFirst(start)
+    guard !additions.isEmpty else { return }
+    let existing = Set(r.lines.map(\.id))
+    guard !additions.contains(where: { existing.contains($0.id) }) else { return }
+    r.lines.append(contentsOf: additions)
+    var bytes = 0
+    for i in r.lines.indices.reversed() {
+      bytes += r.lines[i].text.utf8.count
+      if bytes > 4 << 20 || r.lines.count - i > 200 { r.lines.removeFirst(i+1); break }
+    }
+    r.info.preview = String(r.lines.last?.text.prefix(100) ?? "")
+    if visible.isEmpty { r.problem = nil }
+    r.update()
+  }
   fileprivate func other(_ q: ChatCall, provider: String, folder: String, images: [URL], deliver: CanvasDesktopSend?) async throws -> ChatPage {
     let client = clients[provider]
     let token = scanID
@@ -2472,16 +2821,25 @@ extension AgentHost {
           if !r.loaded || date != r.modified {
             let native = r.nativeID
             let result = await Task.detached(priority: .utility) { () -> LocalRecord? in
+              if provider == "Antigravity" {
+                return LocalRecord(source:provider,id:native,cwd:"",path:url.path,title:"",preview:"",updated:0,rows:LocalRecord.gravity(url))
+              }
               if provider == "Cursor" && url.pathExtension == "vscdb" { return LocalRecord.cursor(url,id:native).first }
               if ["chatSessions","emptyWindowChatSessions"].contains(url.deletingLastPathComponent().lastPathComponent), provider != "导入记录" {
                 return LocalRecord.editor(url,provider,full:true)
               }
               return LocalRecord.read(url, provider, full: true)
             }.value
-            guard rooms[q.thread] === r, let result, result.id == r.nativeID, result.cwd == r.cwd
+            guard rooms[q.thread] === r, let result, result.id == r.nativeID, (provider == "Antigravity" ? shareGravity && r.path == url.path : result.cwd == r.cwd)
             else { throw LinkError("会话文件已变化，请刷新。") }
             r.modified = date
             r.lines = result.rows
+            if provider == "Antigravity" && r.lines.isEmpty {
+              r.put("summary","assistant",r.info.preview.isEmpty ? r.info.title : r.info.preview)
+              r.problem = "暂无可读取的正文，仅显示摘要。"
+              r.update()
+              return page(r,q)
+            }
             if let last = r.lines.last { r.info.preview = String(last.text.prefix(100)) }
             r.problem = r.lines.isEmpty ? "此版本仅能读取会话标题，请在原窗口查看内容。" : nil
             r.update()
@@ -2517,6 +2875,10 @@ extension AgentHost {
           throw LinkError("请重新扫描工具。")
         }
         r.loaded = true
+      }
+      if provider == "DeepSeek Harness", let client, client.resumeOnly, r.acpPipe === client,
+         r.info.access == nil, q.before == nil, q.chatOptions == nil {
+        try await refreshDSH(r, client: client, folder: folder)
       }
       if q.timeline == true { return try await questionsPage(r, q) }
       return page(r, q)
@@ -2567,6 +2929,9 @@ extension AgentHost {
           let busy=await Task.detached { Self.claudeActive(turnID:rID,base:base) }.value
           guard rooms[q.thread] === r,!Task.isCancelled else{throw CancellationError()}
           guard !busy else{throw LinkError("Claude 正在其他窗口使用此会话，未重复启动，草稿已保留。")}
+        }
+        guard r.info.desktopTextOnly != true else {
+          throw LinkError("仅支持向唯一匹配的 Claude 窗口发送纯文字，请检查电脑窗口后重试。")
         }
         try runClaude(r, q, turn, images)
       } else if let client, r.acpPipe === client {
@@ -2694,7 +3059,7 @@ extension AgentHost {
   }
 
   private func runClaude(_ r: Room, _ q: ChatCall, _ turn: String, _ images: [URL]) throws {
-    guard let tool = Self.tool("claude"), UUID(uuidString: r.nativeID) != nil else {
+    guard let tool = claudeExecutable(), UUID(uuidString: r.nativeID) != nil else {
       throw LinkError("请在 Mac 上安装 Claude Code。")
     }
     let job = Process()

@@ -178,6 +178,7 @@ struct Snapshot: Codable {
     var companionPreview:Bool? = nil
     var independentInput:Bool? = nil
     var remoteMicrophone:Bool? = nil
+    var remotePilot:Bool? = nil
     var systemAudio:Bool? = nil
     var peerPointer:Bool? = nil
     var deltaVideo:Bool? = nil
@@ -528,6 +529,7 @@ struct ChatCall: Codable {
   var answers: [String:String]?
   var before: String?
   var timeline: Bool?
+  var searchText: String?
   var chatOptions: String?
   var modelID: String?
   var effort: String?
@@ -535,6 +537,7 @@ struct ChatCall: Codable {
   var macIDs: [UUID]?
   var folderID: UUID?
   var revision: String?
+  var eventCursor: String?
   var cursor: String?
   var offsets: [String: ChatPosition]?
   var workspace:String?
@@ -557,6 +560,8 @@ struct ChatThread: Codable, Identifiable {
   var workspace:String?
   var project:String?
   var access:String?
+  var canSearch:Bool?
+  var desktopTextOnly:Bool?
   var liveID:String?
   var agentName:String {provider ?? "Codex"}
   var label:String { [agentName,project,access].compactMap{$0}.joined(separator:" · ") }
@@ -623,6 +628,9 @@ struct ChatPage: Codable {
   var lines: [ChatLine] = []
   var question: ChatQuestion?
   var revision: String?
+  var searchBefore: String?
+  var partialLine: Bool?
+  var eventCursor: String?
   var more = false
   var cursor: String?
   var receipt: String?

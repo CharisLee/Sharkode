@@ -11,6 +11,7 @@ import (
 // One physical cable per host. Revoking and immediately granting again must
 // never revive a press made under the previous permission.
 type skyGate struct {
+	pilot      pilotGate
 	open       func(bool) (skyOutput, byte)
 	generation atomic.Uint64
 	lease      sync.Mutex
@@ -112,15 +113,43 @@ func (r *skyReceiver) packet(b []byte, now time.Time) []byte {
 	}
 	return nil
 }
-func receiveSky(ctx context.Context, p skyChannel, g *skyGate, watching func() bool) {
+func receiveSky(ctx context.Context, p skyChannel, g *skyGate, watching func() bool, sources ...func() string) {
 	r := skyReceiver{gate: g, open: g.open, watching: func() bool { return ctx.Err() == nil && watching() }}
 	defer r.stop()
+	var pilot pilotSession
+	pilot.ctx = ctx
+	pilot.gate = g
+	pilot.watching = r.watching
+	if len(sources) > 0 {
+		pilot.source = sources[0]
+	}
+	defer pilot.close()
 	for ctx.Err() == nil {
 		b, err := p.ReadMic(100)
 		if err != nil || ctx.Err() != nil {
 			return
 		}
-		if reply := r.packet(b, time.Now()); reply != nil && p.SendMic(reply) != nil {
+		now := time.Now()
+		pilot.tick(now)
+		if l := pilot.live; l != nil {
+			select {
+			case msg := <-l.notes:
+				if p.SendMic(msg) != nil || msg[0] == 45 {
+					pilot.close()
+				}
+			default:
+				if l.ctx.Err() != nil {
+					pilot.close()
+				}
+			}
+		}
+		if len(b) > 0 && (b[0] >= 20 || b[0] == 3 && pilot.active) {
+			if reply := pilot.receive(b, now); reply != nil && p.SendMic(reply) != nil && reply[0] == 2 {
+				pilot.close()
+			}
+			continue
+		}
+		if reply := r.packet(b, now); reply != nil && p.SendMic(reply) != nil {
 			r.stop()
 		}
 	}

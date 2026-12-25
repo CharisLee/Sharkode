@@ -16,6 +16,9 @@ type progressRow struct {
 }
 
 func (r *routeNet) pathKind(a, b w.ICECandidateStats) string {
+	if a.CandidateType == w.ICECandidateTypeRelay || b.CandidateType == w.ICECandidateTypeRelay {
+		return "private"
+	}
 	local, le := netip.ParseAddr(a.IP)
 	remote, re := netip.ParseAddr(b.IP)
 	if le != nil || re != nil {

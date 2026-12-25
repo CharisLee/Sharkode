@@ -122,8 +122,14 @@ struct LoginMethodLabel:View {
             Color.clear.frame(width:22*unit,height:24*unit).overlay {
                 if method == .apple {
                     // Keep the complete Apple-supplied image. Its mark sits slightly above the center of the file.
-                    Image("AppleLoginMark").renderingMode(.template).resizable().scaledToFit()
-                        .frame(width:48*unit,height:48*unit).offset(y:2.4*unit)
+                    // The source is white on opaque black. Mask by brightness, not its solid alpha channel.
+                    Station.onInk
+                        .frame(width:48*unit,height:48*unit)
+                        .mask {
+                            Image("AppleLoginMark").renderingMode(.original).resizable().scaledToFit()
+                                .luminanceToAlpha()
+                        }
+                        .offset(y:2.4*unit)
                 } else {
                     RoundedEnvelopeMark().frame(width:18*unit,height:14*unit)
                 }

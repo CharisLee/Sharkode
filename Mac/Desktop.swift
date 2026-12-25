@@ -26,7 +26,7 @@ enum AgentControls {
         switch name.lowercased() {
         case "cursor": return "Cursor"
         case "opencode", "opencode desktop", "opencode-desktop": return "OpenCode"
-        case "antigravity", "antigravity ide", "google antigravity": return "Antigravity"
+        case "antigravity", "anti gravity", "antigravity ide", "google antigravity": return "Antigravity"
         case "deepseek harness", "deepseek-harness", "deepseekharness": return "DeepSeek Harness"
         default: return nil
         }
@@ -162,6 +162,31 @@ extension DesktopIO {
     func reveal(window: String) async throws { throw LinkError("设备无法切换桌面空间。") }
 }
 
+// A coalesced first packet can land outside the original Finder row before
+// AppKit starts its drag session. Preserve only the short initial trajectory.
+struct LiveDragPath {
+    let origin: CGPoint
+    private(set) var last: CGPoint
+    private var starting = true
+
+    init(_ point: CGPoint) { origin = point; last = point }
+
+    mutating func advance(to target: CGPoint) -> [CGPoint] {
+        defer { last = target }
+        guard starting else { return [target] }
+        let dx = target.x - last.x, dy = target.y - last.y
+        let length = hypot(dx,dy)
+        let distance = hypot(last.x-origin.x,last.y-origin.y)
+        if hypot(target.x-origin.x,target.y-origin.y) >= 9 { starting = false }
+        guard length > 3 else { return [target] }
+        var steps = [CGPoint]()
+        for offset: CGFloat in [3,6,9] where offset < length && distance + offset <= 9 {
+            steps.append(CGPoint(x:last.x + dx*offset/length,y:last.y + dy*offset/length))
+        }
+        return steps + [target]
+    }
+}
+
 @MainActor
 final class MacDesktop: DesktopIO {
     var inputEnabled: Bool { AXIsProcessTrusted() }
@@ -200,6 +225,7 @@ final class MacDesktop: DesktopIO {
         }
         return true
     }
+    private var liveDragPath:LiveDragPath?
     private var rightDrag=false
     private var previousMouseDown:(time:TimeInterval,point:CGPoint)?
     private var clickCount:Int64=1
@@ -208,6 +234,7 @@ final class MacDesktop: DesktopIO {
         guard let timeout=dragTimeout else{return}
         timeout.cancel()
         dragTimeout=nil
+        liveDragPath=nil
         if let point=CGEvent(source:nil)?.location {
             let up=CGEvent(mouseEventSource:nil,mouseType:rightDrag ? .rightMouseUp : .leftMouseUp,mouseCursorPosition:point,mouseButton:rightDrag ? .right : .left)
             up?.setIntegerValueField(.mouseEventClickState,value:clickCount)
@@ -572,8 +599,8 @@ final class MacDesktop: DesktopIO {
         return areas[0]
     }
 
-    func deliverCanvas(_ provider:String,_ id:String,_ text:String)throws->Bool {
-        guard inputEnabled,AXIsProcessTrusted(),UUID(uuidString:id) != nil else{return false}
+    func canvasTargets(_ provider:String,_ id:String)->[WindowTarget] {
+        guard inputEnabled,AXIsProcessTrusted(),UUID(uuidString:id) != nil else{return []}
         let bundles:Set<String>=provider=="Codex" ? ["com.openai.codex","com.openai.chat"] : ["com.anthropic.claudefordesktop"]
         var matches=[WindowTarget]()
         for (key,window) in listed {
@@ -585,6 +612,11 @@ final class MacDesktop: DesktopIO {
                   canvasDocument(ax,provider,id) != nil else{continue}
             matches.append(WindowTarget(id:key,app:owner.applicationName,title:window.title ?? ""))
         }
+        return matches
+    }
+
+    func deliverCanvas(_ provider:String,_ id:String,_ text:String)throws->Bool {
+        let matches = canvasTargets(provider,id)
         guard !matches.isEmpty else{return false}
         guard matches.count==1 else{throw LinkError("多个窗口打开了同一会话，请保留一个后再发送。")}
         _ = try canvasText(matches[0],message:text,binding:(provider,id))
@@ -1703,6 +1735,7 @@ final class MacDesktop: DesktopIO {
                    hypot(pointer.x-last.point.x,pointer.y-last.point.y)<4 {clickCount=2}
                 previousMouseDown = rightDrag || clickCount==2 ? nil : (now,pointer)
                 down.setIntegerValueField(.mouseEventClickState,value:clickCount)
+                liveDragPath = LiveDragPath(pointer)
                 down.post(tap:.cghidEventTap)
                 renewDrag()
                 return
@@ -1712,7 +1745,23 @@ final class MacDesktop: DesktopIO {
                 if absolute || dx != 0 || dy != 0 {
                     previousMouseDown=nil
                     let point=try location(ex,ey,bounds)
-                    CGEvent(mouseEventSource:nil,mouseType:rightDrag ? .rightMouseDragged : .leftMouseDragged,mouseCursorPosition:point,mouseButton:rightDrag ? .right : .left)?.post(tap:.cghidEventTap)
+                    guard var path=liveDragPath else { return }
+                    var previous=path.last
+                    let steps=rightDrag ? [point] : path.advance(to:point)
+                    liveDragPath=rightDrag ? LiveDragPath(point) : path
+                    for (index,step) in steps.enumerated() {
+                        if index > 0 { try await Task.sleep(for:.milliseconds(8)) }
+                        guard dragTimeout != nil else { return }
+                        guard let move=CGEvent(mouseEventSource:nil,mouseType:rightDrag ? .rightMouseDragged : .leftMouseDragged,mouseCursorPosition:step,mouseButton:rightDrag ? .right : .left) else {
+                            releaseDrag()
+                            throw LinkError("无法生成拖动事件。")
+                        }
+                        move.setIntegerValueField(.mouseEventDeltaX,value:Int64(step.x.rounded()-previous.x.rounded()))
+                        move.setIntegerValueField(.mouseEventDeltaY,value:Int64(step.y.rounded()-previous.y.rounded()))
+                        move.setIntegerValueField(.mouseEventClickState,value:clickCount)
+                        move.post(tap:.cghidEventTap)
+                        previous=step
+                    }
                 }
                 renewDrag()
                 return

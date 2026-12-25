@@ -1,5 +1,5 @@
 // Package peer carries bounded, ordered preview messages over direct ICE/DTLS/SCTP.
-// No TURN servers are configured. An underlying VPN may have its own relay.
+// Private TURN is enabled only by an authenticated ticket.
 package peer
 
 import (
@@ -23,6 +23,8 @@ const maxMessage = 6 << 20
 const label = "sharkode-preview-1"
 
 type Link struct {
+	node         string
+	privateOnly  bool
 	passive      *tcpBackup
 	speaker      speakerLane
 	network      *routeNet
@@ -70,10 +72,10 @@ func NewAnswerLink(stun, offer string) (*Link, error) {
 	return answerLinkOnNetwork(stun, offer, screenNetwork(base))
 }
 
-func answerLinkOnNetwork(stun, offer string, base transport.Net) (*Link, error) {
+func answerLinkOnNetwork(stun, offer string, base transport.Net, relay ...*relayOption) (*Link, error) {
 	bounded := len(offer) <= 48000
 	full := bounded && strings.Contains(offer, "\r\n"+retryAttribute)
-	p, err := configuredLink(stun, "", "auto", full, base, answerTCP(offer, full && builtInPrimary(stun)), bounded && (full || builtInPrimary(stun)) && strings.Contains(offer, "\r\n"+trickleAttribute))
+	p, err := configuredLink(stun, "", "auto", full, base, answerTCP(offer, full && builtInPrimary(stun)), bounded && (full || builtInPrimary(stun)) && strings.Contains(offer, "\r\n"+trickleAttribute), relay...)
 	if err == nil && bounded {
 		fixed := strings.Contains(offer, "\r\n"+directPortAttribute)
 		if fixed || strings.Contains(offer, "\r\n"+directLoopbackAttribute) {
@@ -131,8 +133,14 @@ func linkOnNetwork(stun, ifacePrefix, preference string, thorough bool, base tra
 func newLinkOnNetwork(stun, ifacePrefix, preference string, thorough bool, base transport.Net, mayMap bool) (*Link, error) {
 	return configuredLink(stun, ifacePrefix, preference, thorough, base, noTCP, mayMap)
 }
-func configuredLink(stun, ifacePrefix, preference string, thorough bool, base transport.Net, role tcpRole, mayMap bool) (*Link, error) {
+func configuredLink(stun, ifacePrefix, preference string, thorough bool, base transport.Net, role tcpRole, mayMap bool, relay ...*relayOption) (*Link, error) {
 	var s w.SettingEngine
+	only := len(relay) > 0 && relay[0].only
+	if only {
+		role = noTCP
+		mayMap = false
+		stun = ""
+	}
 	planner := newPathPlanner()
 	network, err := networkForLink(base, ifacePrefix, planner)
 	if err != nil {
@@ -173,6 +181,9 @@ func configuredLink(stun, ifacePrefix, preference string, thorough bool, base tr
 	cfg := w.Configuration{ICEServers: discoveryServers(stun, thorough || mayMap || network.cellular && preference != "tailscale")}
 	// An idle desktop may not advance the NACK history for seconds.
 	// Never repeat a request for an obsolete frame indefinitely.
+	if len(relay) > 0 {
+		relay[0].apply(&s, &cfg)
+	}
 	media := new(w.MediaEngine)
 	if err = media.RegisterDefaultCodecs(); err != nil {
 		return nil, err
@@ -193,6 +204,10 @@ func configuredLink(stun, ifacePrefix, preference string, thorough bool, base tr
 		network.lease = newPortSession(!thorough)
 	}
 	p := &Link{passive: passive, network: network, planner: planner, thorough: thorough, micQ: make(chan []byte, 48), inputQ: make(chan inputPacket, 64), pc: pc, opened: make(chan struct{}), done: make(chan struct{}), incoming: make(chan []byte, 2)}
+	if len(relay) > 0 {
+		p.node = relay[0].id
+		p.privateOnly = only
+	}
 	p.wire.origin = time.Now()
 	p.vid.packets = make(chan receivedVideo, videoQueueSize)
 	// Ask the host encoder for a clean frame on a path change. The initial
@@ -399,6 +414,9 @@ func (p *Link) finishLocal(g *localGather) (string, error) {
 	hints := ""
 	if p.thorough && g.kind == w.SDPTypeOffer {
 		hints = retryAttribute
+	}
+	if p.node != "" && g.kind == w.SDPTypeOffer {
+		hints += nodeAttribute + p.node + "\r\n"
 	}
 	if p.updates.requested {
 		p.startUpdates()

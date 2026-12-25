@@ -18,6 +18,9 @@ import (
 )
 
 type watchRecord struct {
+	islandTask                               string // delivery only, no account identifier
+	PendingKind                              string
+	PendingAt                                int64
 	Island                                   islandRegistration
 	Token, Window, Environment, Last, Source string
 	MuteApproval, MuteInput, MuteFailure     bool
@@ -164,19 +167,15 @@ func (g *gateway) taskWatch(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(500)
 		return
 	}
-	if !ok && f.Kind != "finished" && f.Kind != "failed" {
-		w.WriteHeader(204)
+	// Clear stale progress even when the next alert is muted or over quota.
+	// A running state never enters the Android alert queue.
+	if e := g.androidWatchEvent(key, task, f.ID, f.Kind, f.Source, ok); e != nil {
+		w.WriteHeader(500)
 		return
 	}
-	// Running updates only change an active Live Activity. Never send an alert
-	// or put a start event into the Android notification queue.
-	if f.Kind == "running" {
-		if sub.Island.LiveToken == "" || !sub.Completed {
-			w.WriteHeader(204)
-			return
-		}
-	} else if e := g.androidWatchEvent(key, task, f.ID, f.Kind, f.Source, ok); e != nil {
-		w.WriteHeader(500)
+	if (!ok && f.Kind != "finished" && f.Kind != "failed") ||
+		(f.Kind == "running" && (sub.Island.LiveToken == "" || !sub.Completed)) {
+		w.WriteHeader(204)
 		return
 	}
 	if sub.Expires <= time.Now().Unix() || sub.Last == f.ID {
@@ -205,7 +204,7 @@ func (g *gateway) taskWatch(w http.ResponseWriter, r *http.Request) {
 		}
 		title := watchAlertTitle(f.Kind, source)
 		msg := map[string]string{"input_required": "点开任务，补充信息后继续。", "turn_finished": "点开查看这轮回复。", "approval": "点开查看请求，再决定是否允许。", "finished": "点开查看运行结果。", "turn_failed": "点开查看本轮失败原因。", "failed": "点开查看错误信息。"}[f.Kind]
-		body, _ := json.Marshal(map[string]any{"aps": map[string]any{"alert": map[string]string{"title": title, "body": msg}, "sound": "default"}, "device": dev, "window": sub.Window, "task": task, "kind": f.Kind, "eventID": f.ID, "source": source})
+		body, _ := json.Marshal(map[string]any{"aps": map[string]any{"alert": map[string]string{"title": title, "body": msg}, "sound": "default", "thread-id": "watch-" + dev}, "device": dev, "window": sub.Window, "task": task, "kind": f.Kind, "eventID": f.ID, "source": source})
 		req, _ := http.NewRequestWithContext(r.Context(), "POST", origin+"/3/device/"+sub.Token, bytes.NewReader(body))
 		req.Header.Set("authorization", "bearer "+auth)
 		req.Header.Set("apns-topic", "org.example.community.mobile")
@@ -239,7 +238,16 @@ func (g *gateway) taskWatch(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		if now.Last != f.ID {
+			now.PendingKind, now.PendingAt = "", 0
+			if ok && (f.Kind == "approval" || f.Kind == "input_required") && now.enabled(f.Kind) {
+				now.PendingKind, now.PendingAt = f.Kind, time.Now().Unix()
+			}
 			delivery = now
+			delivery.Last = f.ID
+			delivery.islandTask = dev + "/" + task
+			if islandAuth != "" && now.Island.LiveToken != "" && now.Island.Count > 1 {
+				delivery = priorityWatch(t, u+"/", key, delivery, time.Now().Unix())
+			}
 		}
 		if f.Kind == "finished" || f.Kind == "failed" {
 			return bucket(t, "task-watch").Delete([]byte(key))
@@ -252,7 +260,11 @@ func (g *gateway) taskWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if delivery.Island.LiveToken != "" && islandAuth != "" {
-		go sendIsland(delivery, f.Kind, f.Source, f.ID, islandAuth, time.Now())
+		kind, source, id := f.Kind, f.Source, f.ID
+		if delivery.PendingKind != "" && delivery.islandTask != dev+"/"+task {
+			kind, source, id = delivery.PendingKind, delivery.Source, delivery.Last
+		}
+		go sendIsland(delivery, kind, source, id, islandAuth, time.Now())
 	}
 	w.WriteHeader(204)
 }
@@ -338,4 +350,24 @@ func watchAlertTitle(kind, source string) string {
 	}
 	icon, message, _ := strings.Cut(title, " ")
 	return icon + " " + source + " · " + message
+}
+
+// Only registrations for this account, phone and Live Activity can compete.
+// A running update for a different task must not hide an outstanding decision.
+func priorityWatch(tx *bolt.Tx, prefix, current string, best watchRecord, now int64) watchRecord {
+	c := bucket(tx, "task-watch").Cursor()
+	p := []byte(prefix)
+	for k, v := c.Seek(p); k != nil && bytes.HasPrefix(k, p); k, v = c.Next() {
+		if string(k) == current {
+			continue
+		}
+		var other watchRecord
+		if json.Unmarshal(v, &other) != nil || other.PendingAt <= best.PendingAt || other.PendingAt <= now-900 || other.Expires <= now || other.Token != best.Token || other.Island.LiveToken != best.Island.LiveToken || other.Environment != best.Environment || !other.enabled(other.PendingKind) || other.Last == "" {
+			continue
+		}
+		other.islandTask = strings.TrimPrefix(string(k), prefix)
+		other.Island = best.Island
+		best = other
+	}
+	return best
 }

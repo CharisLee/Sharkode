@@ -50,7 +50,7 @@ func TestConnectionProgressMarksOnlySelectedManualUDP(t *testing.T) {
 		{"probing", "pair", "udp", w.StatsICECandidatePairStateInProgress, 52918, w.ICECandidateTypeHost, `{"v4":{"phase":2,"ms":0}}`},
 		{"different port", "pair", "udp", w.StatsICECandidatePairStateSucceeded, 4000, w.ICECandidateTypeHost, `{"v4":{"phase":4,"ms":18}}`},
 		{"TCP", "pair", "tcp", w.StatsICECandidatePairStateSucceeded, 52918, w.ICECandidateTypeHost, `{"v4":{"phase":4,"ms":18}}`},
-		{"relay", "pair", "udp", w.StatsICECandidatePairStateSucceeded, 52918, w.ICECandidateTypeRelay, `{"v4":{"phase":4,"ms":18}}`},
+		{"relay", "pair", "udp", w.StatsICECandidatePairStateSucceeded, 52918, w.ICECandidateTypeRelay, `{"private":{"phase":4,"ms":18}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			report := w.StatsReport{

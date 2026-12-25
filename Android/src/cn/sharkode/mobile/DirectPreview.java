@@ -100,6 +100,25 @@ final class DirectPreview {
                 return peer;
             }catch(Exception failed){peer.close();throw failed;}
         }
+        peer.Link configured(HostClient host,String preference,boolean retry,OpeningTrace trace)throws Exception{
+            String policy=host.privateRoute;
+            if(policy.equals("off")||(!retry&&policy.startsWith("auto")))return takeOrCreate(preference,retry,trace);
+            JSONObject ticket;
+            try{ticket=host.relayConfig("ticket",new JSONObject());}
+            catch(Exception unavailable){
+                if(policy.equals("only"))throw unavailable;
+                return takeOrCreate(preference,retry,trace);
+            }
+            if(preparation!=null){
+                peer.Link old=preparation.get();
+                if(old!=null)old.close();
+            }
+            check();
+            peer.Link fresh=Peer.newPrivateViewerLink("stun:gateway.example.invalid:443","",preference,retry,ticket.toString());
+            viewer=fresh;
+            try{check();fresh.enableVideoReceiver();return fresh;}
+            catch(Exception e){fresh.close();throw e;}
+        }
         peer.Link takeOrCreate(String preference,boolean retry,OpeningTrace trace)throws Exception{
             peer.Link local=preparation==null?null:preparation.get();
             check();
@@ -146,7 +165,7 @@ final class DirectPreview {
             report=CompletableFuture.runAsync(()->sendMetric("attempt"),signalling);
             android.net.ConnectivityManager network=ctx.getSystemService(android.net.ConnectivityManager.class);
             compact=network!=null&&network.isActiveNetworkMetered();
-            try{peer=pending.takeOrCreate(preference,retry,trace);}
+            try{peer=pending.configured(host,preference,retry,trace);}
             catch(Exception failed){
                 if(!pending.cancelled)result("gather");
                 throw failed;
@@ -210,7 +229,7 @@ final class DirectPreview {
                 if(trace!=null){trace.mark("pair",peer.firstPairAge());trace.mark("channel");}
                 if(("macos".equals(platform)||"windows".equals(platform))&&state.optBoolean("remoteMicrophone")){
                     try{
-                        peer.openMic();mic=true;
+                        if(state.optBoolean("remotePilot"))peer.openVoiceMic();else peer.openMic();mic=true;
                         signalling.execute(()->{
                             try{
                                 for(int i=0;i<50&&!peer.micReady();i++)Thread.sleep(60);
@@ -391,7 +410,7 @@ final class DirectPreview {
     boolean negotiating(){return negotiating!=null;}
     boolean stillPeer(){return channel!=null&&!push;}
     boolean lastRelay(){return "服务器转发".equals(path);}
-    boolean lastDirect(){return channel!=null&&path.startsWith("P2P");}
+    boolean lastDirect(){return channel!=null&&(path.startsWith("P2P")||path.equals("私有中转"));}
     long packetAge(){return channel==null?-1:channel.firstPacketAge();}
     boolean streaming(){return push&&window!=null;}
     private volatile boolean adapted;
@@ -595,13 +614,15 @@ final class DirectPreview {
             }
             if(state.has("frame")){
                 mode.receivedFrame();
-                active.result("direct");
+                boolean viaNode=channel.usingPrivateRelay();
+                if(ctx.opening!=null)ctx.opening.viaNode=viaNode;
+                active.result(viaNode?"private":"direct");
                 canHandover=push&&switchable&&trickleHost==host;
                 if(push&&switchable&&active.rpc&&!rpcRegistered){
                     host.rpcLink=channel;rpcRegistered=true;
                 }
                 attempts.reset();
-                path=push?"P2P 直连 · 视频流":"P2P 直连 · 逐帧";
+                path=viaNode?"私有中转":push?"P2P 直连 · 视频流":"P2P 直连 · 逐帧";
                 // Never reuse a channel with an ambiguous or late input acknowledgement.
                 if(active.independent&&!inputStarted){
                     inputRoute=new InputRoute(host,channel);inputStarted=true;
@@ -643,6 +664,7 @@ final class DirectPreview {
             path=!attempts.retry()?"正在尝试直连":"正在重试直连";
             return Main.obj("unchanged",true,"supportsVideo",true,"displayVideo",true);
         }
+        if(!host.allowOfficial())throw new HostClient.RelayDenied(false);
         path="服务器转发";
         if(ctx.opening!=null)ctx.opening.card.relay(2);
         JSONObject read=ctx.relayIdle.slow(SystemClock.elapsedRealtime())?snapshot(request.getJSONObject("videoWindow").getString("_0")):ordinary(request,mode);

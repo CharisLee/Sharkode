@@ -181,6 +181,14 @@ final class CanvasDialog extends Dialog {
         return page;
     }
     final class Bridge {
+        @JavascriptInterface public String linePosition(String text){
+            try{
+                byte[] bytes=text.getBytes(StandardCharsets.UTF_8);
+                byte[] hash=MessageDigest.getInstance("SHA-256").digest(bytes);
+                return Main.obj("count",bytes.length,"digest",android.util.Base64.encodeToString(
+                    Arrays.copyOf(hash,12),android.util.Base64.NO_WRAP)).toString();
+            }catch(Exception e){return "null";}
+        }
         @JavascriptInterface public String brandBounds(){return geometry;}
         @JavascriptInterface public void brandReady(){web.post(()->{
             if(active())web.postVisualStateCallback(1,new WebView.VisualStateCallback(){

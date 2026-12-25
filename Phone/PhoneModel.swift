@@ -54,11 +54,12 @@ struct PairedComputer: Codable, Identifiable {
         }
     }
     enum Path: String {
-        case lan, v6, v4, mesh, relay, peer
-        static let visible: [Path] = [.lan,.v6,.v4,.mesh,.relay]
+        case lan, v6, v4, mesh, relay, peer, node = "private"
+        static let visible: [Path] = [.lan,.v6,.v4,.mesh,.node,.relay]
         var title: String {
             switch self {
             case .lan: "局域网直连"
+            case .node: "私有中转"
             case .mesh: "Tailscale 虚拟网络直连"
             case .v6: "IPv6 公网直连"
             case .v4: "IPv4 NAT 穿透直连"
@@ -74,7 +75,15 @@ struct PairedComputer: Codable, Identifiable {
     @Published private var connected = false
     var waitingForFrame: Bool { connected || paths[.relay]?.phase == 4 }
     var displayedPaths: [Path] {
-        Path.visible.filter { $0 != .mesh || paths[.mesh] != nil }
+        Path.visible.filter { $0 != .mesh || paths[$0] != nil }
+    }
+    func idleLabel(_ path:Path, policy:String) -> String {
+        if path == .relay { return policy == "off" || policy.hasSuffix("+official") ? "备用" : "未启用" }
+        if path == .node && policy == "off" { return "未启用" }
+        if ready || waitingForFrame { return "未使用" }
+        if path == .node && policy.hasPrefix("auto") { return "备用" }
+        if path != .node && policy == "only" { return "未使用" }
+        return "待探测"
     }
     func statusNote(_ previous:String) -> String {
         waitingForFrame || ready ? "" : previous
@@ -978,6 +987,7 @@ final class PhoneModel: ObservableObject {
 // A selection owns a trace, not an ICE session. Keep timestamps local and
 // batch only relative timings, never a frame ID, title, address or SDP.
 @MainActor final class OpeningTrace {
+    var viaPrivateNode=false
     var progress: ConnectionProgress?
     static var current:OpeningTrace?
     private let account:CloudAccount, endpoint:String
@@ -1072,7 +1082,7 @@ final class PhoneModel: ObservableObject {
     func submitted(_ id:UUID,feed:CanvasVideoFeed,previous:CVPixelBuffer?,avc:Bool,decoded:Bool){
         guard !ended else{return}
         settleInteraction()
-        let direct=directIDs.contains(id), event=direct ? "visible":"relayVisible"
+        let direct=directIDs.contains(id), event=direct ? (viaPrivateNode ? "privateVisible":"visible"):"relayVisible"
         if progress?.ready == false {progress?.complete(direct:direct, relayed:relayIDs.contains(id))}
         if sourceIsDirect != direct {sourceIsDirect=direct;sourceEpoch+=1}
         let epoch=sourceEpoch
@@ -1102,7 +1112,7 @@ final class PhoneModel: ObservableObject {
     func needsBuffer(_ id:UUID)->Bool {
         let direct=directIDs.contains(id)
         return !ended && (direct != sourceIsDirect || verifyingEpoch != sourceEpoch) &&
-            !seen.contains(direct ? "visible":"relayVisible")
+            !seen.contains(direct ? (viaPrivateNode ? "privateVisible":"visible"):"relayVisible")
     }
     func finish(){
         guard !ended else{return}

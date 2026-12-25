@@ -317,6 +317,7 @@ final class Host: ObservableObject {
     private let agentHost=AgentHost()
     private var agentKey:String? { savedPairing?.device.map{"agent.chat."+($0.uuidString)} }
     var agentFolder:String {agentKey.flatMap{UserDefaults.standard.string(forKey:$0)} ?? ""}
+    var agentGravity:Bool {agentKey.map{UserDefaults.standard.bool(forKey:$0+".gravity")} ?? false}
     var agentAuto:Bool {agentKey.map{(UserDefaults.standard.object(forKey:$0+".discover") as? Bool) ?? true} ?? false}
     func agentPaths(_ kind:String)->[String]{
         guard let key=agentKey else{return []}
@@ -369,11 +370,12 @@ final class Host: ObservableObject {
         agentHost.reset()
         objectWillChange.send()
         let prefs=UserDefaults.standard
+        if kind=="gravity"{prefs.set(enabled,forKey:key+".gravity");return}
         if kind=="discover"{prefs.set(enabled,forKey:key+".discover");if enabled{prepareCanvasAccess()};return}
         if kind=="folders" || kind=="clear"{prefs.removeObject(forKey:key)}
         if kind=="clear"{
             prefs.set(false,forKey:key+".discover")
-            for k in ["folders","excluded","imports","adapters"]{prefs.removeObject(forKey:key+"."+k)}
+            for k in ["folders","excluded","imports","adapters","gravity"]{prefs.removeObject(forKey:key+"."+k)}
         }else{prefs.set(Array(Set(paths)).sorted(),forKey:key+"."+kind)}
         if kind=="folders" || kind=="excluded" {prepareCanvasAccess()}
     }
@@ -679,7 +681,10 @@ final class Host: ObservableObject {
                     return .state(Snapshot(instance:epoch,computer:ProcessInfo.processInfo.hostName,inputEnabled:true,agentPage:page))
                 }
                 let urls = try attachments.chatURLs(call)
-                var page=try await agentHost.perform(call,folder:agentPaths("folders").first ?? "",auto:agentAuto,manual:agentPaths("folders"),hidden:agentPaths("excluded"),adapters:agentPaths("adapters"),imports:agentPaths("imports"), files:urls, deliver:{ [weak self] provider,id,text in
+                var page=try await agentHost.perform(call,folder:agentPaths("folders").first ?? "",auto:agentAuto,gravityHistory:agentGravity,manual:agentPaths("folders"),hidden:agentPaths("excluded"),adapters:agentPaths("adapters"),imports:agentPaths("imports"), files:urls, claudeWindow:{ [weak self] id in
+                    guard let self,self.online,self.generation==epoch,let mac=self.desktop as? MacDesktop else{return false}
+                    return mac.canvasTargets("Claude Code",id).count == 1
+                }, deliver:{ [weak self] provider,id,text in
                     guard let self,self.online,self.generation==epoch,self.account != nil,
                           self.desktop.inputEnabled,let mac=self.desktop as? MacDesktop else {throw CancellationError()}
                     return try mac.deliverCanvas(provider,id,text)

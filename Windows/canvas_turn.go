@@ -2,15 +2,17 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
 type canvasPrompt struct {
-	request any
-	card    object
-	kind    string
+	thread, turn string
+	request      any
+	card         object
+	kind         string
 }
 type canvasDraft struct {
 	turn      string
@@ -96,6 +98,27 @@ func (c *canvasClient) event(v object) {
 		return
 	}
 	switch v["method"] {
+	case "serverRequest/resolved":
+		if id := p["requestId"]; id != nil {
+			kept := d.questions[:0]
+			for _, question := range d.questions {
+				if fmt.Sprint(question.request) != fmt.Sprint(id) {
+					kept = append(kept, question)
+				}
+			}
+			d.questions = kept
+		}
+	case "turn/started":
+		if id := cs(co(p["turn"])["id"]); id != "" && id != d.turn {
+			d.turn = id
+			kept := d.questions[:0]
+			for _, question := range d.questions {
+				if question.turn == id {
+					kept = append(kept, question)
+				}
+			}
+			d.questions = kept
+		}
 	case "turn/completed":
 		if d.turn != "" && cs(co(p["turn"])["id"]) == d.turn {
 			d.failed = cs(co(p["turn"])["status"]) == "failed"
@@ -133,7 +156,11 @@ func (c *canvasClient) event(v object) {
 		} else if kind == "item/fileChange/requestApproval" {
 			card["title"] = "允许本次文件修改吗？"
 		}
-		d.questions = append(d.questions, canvasPrompt{v["id"], card, kind})
+		turn := cs(p["turnId"])
+		if turn == "" {
+			turn = d.turn
+		}
+		d.questions = append(d.questions, canvasPrompt{thread: cs(p["threadId"]), turn: turn, request: v["id"], card: card, kind: kind})
 	}
 }
 func (c *canvasClient) answer(d *canvasDraft, q canvasRequest) bool {
@@ -141,7 +168,7 @@ func (c *canvasClient) answer(d *canvasDraft, q canvasRequest) bool {
 		return false
 	}
 	p := d.questions[0]
-	if p.card["id"] != q.Prompt {
+	if p.thread != q.Thread || p.turn != d.turn || p.card["id"] != q.Prompt {
 		return false
 	}
 	result := object{}
