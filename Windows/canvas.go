@@ -28,6 +28,7 @@ type canvasClient struct {
 	listDeadline time.Time
 	claudeRooms  map[string]claudeRoom
 	claudeJobs   map[string]*claudeJob
+	codexLocal   codexLocalState
 	sources      map[string]canvasSource
 	deliver      func(context.Context, string, string) string
 	folders      map[string]string
@@ -256,6 +257,7 @@ func (c *canvasClient) ensureEpoch(epoch string) {
 		c.acpRooms = nil
 		c.acpHistory = nil
 		c.claudeRooms = nil
+		c.codexLocal = codexLocalState{}
 		c.sources = nil
 		c.watchCursor = ""
 		c.watchRetry = time.Time{}
@@ -394,6 +396,13 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 		}
 		return reply()
 	}
+	if strings.HasPrefix(q.Thread, codexLocalPrefix) {
+		extra = true
+		if problem := h.codexLocalRPC(ctx, q, page); problem != "" {
+			return reject(problem)
+		}
+		return reply()
+	}
 	key := q.Thread + "/" + strings.ToLower(q.ID)
 	if q.Op == "receipt" || q.Op == "send" && c.receipts[key] != "" {
 		r := c.receipts[key]
@@ -511,6 +520,7 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 			return reject("请在电脑启动新版 Codex 共享服务，并确认已安装 Codex CLI。")
 		}
 		summaries = finishACP(summaries)
+		summaries = append(summaries, c.discoverCodexLocal(nil)...)
 		hints, _ := page["detected"].([]string)
 		page["detected"] = append(hints, "Codex · 暂不可用，请检查桌面服务和 CLI")
 		page["providers"] = []string{}
@@ -569,6 +579,13 @@ func (h *host) canvasRPC(ctx context.Context, raw []byte, measure func(string, s
 			}
 			c.catalog[id] = room
 			rooms = append(rooms, room)
+		}
+		if q.Cursor == "" && q.ChatOptions == "includeWindows" {
+			online := make(map[string]bool, len(c.catalog))
+			for id := range c.catalog {
+				online[strings.ToLower(id)] = true
+			}
+			rooms = append(rooms, c.discoverCodexLocal(online)...)
 		}
 		page["threads"] = rooms
 		page["providers"] = []string{"Codex"}
