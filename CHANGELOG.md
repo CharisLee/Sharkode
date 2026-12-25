@@ -2,6 +2,11 @@
 
 ## 未发布
 
+- Windows Canvas 在开启本机「共享其他 AI 窗口与摘要」和「共享 Antigravity 与 CLI 对话正文（只读）」后，补充显示 Codex 本机落盘会话（含已归档会话）的只读历史：在线会话自动去重，离线或服务未启动时也可查看，支持分页、增量读取、时间线搜索与常见凭据脱敏，不共享子代理和内部上下文，续聊仍需使用在线 Codex 会话。
+- 将 `CloudAccount.client` 的每主机最大 HTTP 连接数从默认值提升至 24，避免并发 `/pull` 槽位在 HTTP/1.1 环境下阻塞 `/reply` 与状态请求，并为 `SignalGate.accept` 补充非有限时间戳校验。
+- 修复 Mac `ReadingStream` 停流时 `VTCompressionSession` 与编码回调、码率属性更新的并发销毁竞态，并在取消打开中的流时补全 `stop()` 清理。
+- Cloud 网关跟踪各设备的活跃 `/pull` 状态，当曾在线的电脑连续离线超过 18 秒且无活跃拉取连接时，`/call` 立即返回 `504` 而不再阻塞等待完整超时，冷启动未知设备不受影响，并补充虚拟时钟单测。
+- Mac 端新增 `ProcessRunner` 子进程命令执行封装，运行期间并行排空 `stdout` 与 `stderr` 并限制保留字节上限，避免大输出写满管道导致假超时，并补充大输出、截断、取消与超时单次回调测试。
 - Canvas 支持从消息或输入框选取文字发往其他会话，保留原草稿与附件。发送结果不确定时只查询原请求。Windows 与 Mac 校验发送标识、目标和审批轮次。感谢 [@otaku-8bit](https://github.com/challmy/Sharkode/pull/73) 和 [@Ysev7n](https://github.com/challmy/Sharkode/pull/75)。
 - 全屏工具栏分开提供系统输入和电脑快捷键，更多菜单可调画质。Android 按设备分组显示运行通知，Apple 实时活动优先展示待回答、待审批任务。感谢 @otaku-8bit 的 [#65](https://github.com/challmy/Sharkode/pull/65) 和 [#72](https://github.com/challmy/Sharkode/pull/72)。
 - Windows Canvas 分别控制窗口摘要、本地历史、Claude Code 续聊与 ACP 访问。升级后请检查「连接与隐私」各项授权。保留 #70 的本地记录脱敏与读取限制。
